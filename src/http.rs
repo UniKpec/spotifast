@@ -5,6 +5,29 @@ use std::time::Duration;
 
 use crate::settings::ProxyConfig;
 
+struct Clients {
+    primary: reqwest::Client,
+    http1_fallback: reqwest::Client,
+    http1_tls12_fallback: reqwest::Client,
+}
+
+impl Clients {
+    fn from_proxy(proxy: &ProxyConfig) -> Result<Self, String> {
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .build()
+                .map_err(|error| error.without_url().to_string())
+        };
+        Ok(Self {
+            primary: build_client(proxy)?,
+            http1_fallback: build_http1_fallback(proxy)?,
+            http1_tls12_fallback: build(
+                http1_builder(proxy)?.max_tls_version(reqwest::tls::Version::TLS_1_2),
+            )?,
+        })
+    }
+}
+
 /// A cheap-to-clone handle to the process HTTP client.
 ///
 /// Replacing the inner client updates every clone: the Web API, token
@@ -12,18 +35,24 @@ use crate::settings::ProxyConfig;
 /// on the next request.
 #[derive(Clone)]
 pub struct Http {
-    inner: Arc<RwLock<Result<reqwest::Client, String>>>,
+    inner: Arc<RwLock<Result<Clients, String>>>,
 }
 
 impl Http {
     pub fn new(client: reqwest::Client) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Ok(client))),
+            inner: Arc::new(RwLock::new(Ok(Clients {
+                primary: client.clone(),
+                http1_fallback: client.clone(),
+                http1_tls12_fallback: client,
+            }))),
         }
     }
 
     pub fn from_proxy(proxy: &ProxyConfig) -> Result<Self, String> {
-        build_client(proxy).map(Self::new)
+        Ok(Self {
+            inner: Arc::new(RwLock::new(Ok(Clients::from_proxy(proxy)?))),
+        })
     }
 
     /// Keep the interface available to repair settings without permitting
@@ -35,7 +64,17 @@ impl Http {
     }
 
     pub fn replace(&self, client: reqwest::Client) {
-        *self.inner.write().unwrap_or_else(|lock| lock.into_inner()) = Ok(client);
+        *self.inner.write().unwrap_or_else(|lock| lock.into_inner()) = Ok(Clients {
+            primary: client.clone(),
+            http1_fallback: client.clone(),
+            http1_tls12_fallback: client,
+        });
+    }
+
+    pub fn replace_from_proxy(&self, proxy: &ProxyConfig) -> Result<(), String> {
+        let clients = Clients::from_proxy(proxy)?;
+        *self.inner.write().unwrap_or_else(|lock| lock.into_inner()) = Ok(clients);
+        Ok(())
     }
 
     pub fn block(&self, error: String) {
@@ -46,7 +85,27 @@ impl Http {
         self.inner
             .read()
             .unwrap_or_else(|lock| lock.into_inner())
-            .clone()
+            .as_ref()
+            .map(|pair| pair.primary.clone())
+            .map_err(Clone::clone)
+    }
+
+    pub fn http1_client(&self) -> Result<reqwest::Client, String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .as_ref()
+            .map(|pair| pair.http1_fallback.clone())
+            .map_err(Clone::clone)
+    }
+
+    pub fn http1_tls12_client(&self) -> Result<reqwest::Client, String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .as_ref()
+            .map(|clients| clients.http1_tls12_fallback.clone())
+            .map_err(Clone::clone)
     }
 }
 
@@ -64,9 +123,33 @@ impl From<reqwest::Client> for Http {
 
 pub fn build_client(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
     client_builder(proxy)?
+        .connect_timeout(Duration::from_secs(4))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Some(Duration::from_secs(20)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.without_url().to_string())
+}
+
+/// Fresh HTTP/1.1 client with pooling disabled for fallback retries when
+/// DPI or middleboxes reset idle HTTP/2 streams.
+pub fn build_http1_fallback(proxy: &ProxyConfig) -> Result<reqwest::Client, String> {
+    http1_builder(proxy)?
+        .build()
+        .map_err(|error| error.without_url().to_string())
+}
+
+fn http1_builder(proxy: &ProxyConfig) -> Result<reqwest::ClientBuilder, String> {
+    Ok(client_builder(proxy)?
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(4))
+        .tcp_nodelay(true)
+        .timeout(Duration::from_secs(30)))
 }
 
 /// Collection mutations must not be replayed after an uncertain response.
@@ -158,9 +241,11 @@ mod tests {
         let api = http.clone();
         assert!(artwork.client().is_err());
         assert!(api.client().is_err());
+        assert!(api.http1_tls12_client().is_err());
         http.replace(build_client(&ProxyConfig::Off).unwrap());
         assert!(artwork.client().is_ok());
         assert!(api.client().is_ok());
+        assert!(api.http1_tls12_client().is_ok());
     }
 
     #[test]

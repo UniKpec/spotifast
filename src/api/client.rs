@@ -160,13 +160,25 @@ impl WebTokens {
         if force || guard.needs_refresh() {
             let client_id = guard.client_id.clone();
             let refresh_token = guard.refresh_token.clone();
-            match crate::auth::refresh(
-                &self.http.client().map_err(ApiError::Network)?,
-                &client_id,
-                &refresh_token,
-            )
-            .await
-            {
+            let mut result = None;
+            for (step, delay_ms) in [(0usize, 0u64), (1, 200), (2, 400)] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let http_client = match step {
+                    0 => self.http.client(),
+                    1 => self.http.http1_client(),
+                    _ => self.http.http1_tls12_client(),
+                }
+                .map_err(ApiError::Network)?;
+                let reply = crate::auth::refresh(&http_client, &client_id, &refresh_token).await;
+                let unreachable = matches!(reply, Err(crate::auth::TokenEndpointError::Unreachable(_)));
+                result = Some(reply);
+                if !unreachable {
+                    break;
+                }
+            }
+            match result.expect("refresh runs at least once") {
                 Ok(response) => match crate::auth::StoredToken::from_response(
                     &client_id,
                     response,
@@ -562,7 +574,8 @@ impl ApiClient {
         // alive for that whole wait, not only while bytes are on the wire.
         let _activity = ActivityGuard::begin(&self.activity);
 
-        let mut attempt = 0;
+        let mut attempt: u32 = 0;
+        let mut transport_retries = 0;
         let queue_write = method == Method::POST && path == "/me/player/queue";
         loop {
             attempt = u32::saturating_add(attempt, 1);
@@ -575,10 +588,13 @@ impl ApiClient {
             // extended the cooldown, and sending now would only earn another.
             self.wait_for_cooldown().await;
             let token = provider.access_token().await?;
-            let mut request = self
-                .http
-                .client()
-                .map_err(ApiError::Network)?
+            let client = match transport_retries {
+                0 => self.http.client(),
+                1 => self.http.http1_client(),
+                _ => self.http.http1_tls12_client(),
+            }
+            .map_err(ApiError::Network)?;
+            let mut request = client
                 .request(method.clone(), &url)
                 .bearer_auth(&token)
                 .query(query);
@@ -591,8 +607,48 @@ impl ApiClient {
             } else if matches!(method, Method::PUT | Method::POST | Method::DELETE) {
                 request = request.header(reqwest::header::CONTENT_LENGTH, "0");
             }
-            let response = request.send().await?;
-            let status = response.status();
+            // A reset can arrive after the headers, while reading the body.
+            let result = async {
+                let response = request.send().await?;
+                let status = response.status();
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .cloned();
+                let body = if status == StatusCode::TOO_MANY_REQUESTS {
+                    response.text().await.unwrap_or_default()
+                } else if attempt == 1
+                    && (status == StatusCode::UNAUTHORIZED
+                        || (status.is_server_error() && method == Method::GET))
+                {
+                    String::new()
+                } else {
+                    response.text().await?
+                };
+                Ok((status, retry_after, body))
+            }
+            .await;
+            let (status, retry_after, text) = match result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    log_transport_error_chain(self.source, &method, path, &error);
+                    if is_transport_retryable(&method, path)
+                        && let Some(delay) = [150, 350, 700].get(transport_retries)
+                        && (error.is_connect()
+                            || error.is_request()
+                            || error.is_timeout()
+                            || error.is_body()
+                            || error.is_decode())
+                    {
+                        transport_retries += 1;
+                        attempt -= 1; // Transport failures have no HTTP status.
+                        drop(permit);
+                        tokio::time::sleep(Duration::from_millis(*delay)).await;
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+            };
 
             if status == StatusCode::UNAUTHORIZED && attempt == 1 {
                 drop(permit);
@@ -600,13 +656,11 @@ impl ApiClient {
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let wait = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
+                let wait = retry_after
+                    .as_ref()
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok())
                     .map_or(Duration::from_secs(1), Duration::from_secs);
-                let text = response.text().await.unwrap_or_default();
                 if is_quota_exhausted(&text) {
                     return Err(ApiError::QuotaExhausted);
                 }
@@ -637,7 +691,6 @@ impl ApiClient {
                 tokio::time::sleep(Duration::from_millis(800)).await;
                 continue;
             }
-            let text = response.text().await?;
             log::debug!(
                 "Spotify request source={} method={} path={} status={} duration_ms={}",
                 self.source,
@@ -1341,6 +1394,60 @@ impl ApiClient {
     }
 }
 
+fn is_transport_retryable(method: &Method, path: &str) -> bool {
+    if *method == Method::GET {
+        return true;
+    }
+    *method == Method::PUT
+        && matches!(
+            path,
+            "/me/player"
+                | "/me/player/play"
+                | "/me/player/pause"
+                | "/me/player/volume"
+                | "/me/player/seek"
+                | "/me/player/repeat"
+                | "/me/player/shuffle"
+        )
+}
+
+fn log_transport_error_chain(source: ApiSource, method: &Method, path: &str, error: &reqwest::Error) {
+    use std::error::Error as _;
+    let mut chain = String::new();
+    let mut current = error.source();
+    while let Some(cause) = current {
+        if !chain.is_empty() {
+            chain.push_str(" -> ");
+        }
+        chain.push_str(&cause.to_string());
+        current = cause.source();
+    }
+    let kind = if error.is_timeout() {
+        "timed out"
+    } else if error.is_connect() {
+        "connect error"
+    } else if error.is_request() {
+        "request error"
+    } else {
+        "transport error"
+    };
+    if chain.is_empty() {
+        log::warn!(
+            "Spotify transport error source={} method={} path={}: {kind}",
+            source,
+            method,
+            logged_path(path),
+        );
+    } else {
+        log::warn!(
+            "Spotify transport error source={} method={} path={}: {kind} ({chain})",
+            source,
+            method,
+            logged_path(path),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1786,6 +1893,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn safe_read_survives_three_truncated_transport_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client_with_token(
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+            "test",
+        );
+        let server = tokio::spawn(async move {
+            for attempt in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                if attempt == 3 {
+                    socket.write_all(b"{}").await.unwrap();
+                }
+            }
+        });
+        assert_eq!(
+            client.send(Method::GET, "/me", &[], None).await.unwrap(),
+            "{}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_request_queued_for_a_permit_waits_out_a_cooldown_set_meanwhile() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2145,5 +2281,27 @@ mod tests {
         shared.extend_cooldown(Duration::from_secs(10)).await;
         assert!(*shared.cooldown_until.lock().await > Instant::now());
         assert!(*personal.cooldown_until.lock().await <= Instant::now());
+    }
+
+    #[test]
+    fn transport_retryable_only_allows_safe_gets_and_idempotent_player_puts() {
+        assert!(is_transport_retryable(&Method::GET, "/me/player/devices"));
+        assert!(is_transport_retryable(&Method::GET, "/me/playlists"));
+        for path in [
+            "/me/player",
+            "/me/player/play",
+            "/me/player/pause",
+            "/me/player/volume",
+            "/me/player/seek",
+            "/me/player/repeat",
+            "/me/player/shuffle",
+        ] {
+            assert!(is_transport_retryable(&Method::PUT, path), "{path}");
+        }
+        assert!(!is_transport_retryable(&Method::POST, "/me/player/queue"));
+        assert!(!is_transport_retryable(&Method::POST, "/me/player/next"));
+        assert!(!is_transport_retryable(&Method::POST, "/playlists/1/tracks"));
+        assert!(!is_transport_retryable(&Method::DELETE, "/me/tracks"));
+        assert!(!is_transport_retryable(&Method::PUT, "/playlists/1/tracks"));
     }
 }

@@ -1413,7 +1413,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 "How much light shows through the glass. 100% is as designed.",
             ),
         )
-        .when(app.settings.custom_theme.is_none() && app.settings.theme == ThemeChoice::Glass),
+        .when(
+            app.settings.custom_theme.is_none()
+                && matches!(
+                    app.settings.theme,
+                    ThemeChoice::Glass | ThemeChoice::SpotifastModern
+                ),
+        ),
     ];
     for index in [8, 9, 10] {
         appearance_rows[index].available &= visualizers;

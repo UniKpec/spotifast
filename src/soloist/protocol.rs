@@ -80,7 +80,8 @@ struct Endpoint {
 pub struct Client {
     endpoint: Arc<RwLock<Endpoint>>,
     /// Soloist acknowledgements have command names, not request IDs.
-    serial: Arc<tokio::sync::Mutex<()>>,
+    /// Keep one persistent command WebSocket per active Soloist port.
+    conn: Arc<tokio::sync::Mutex<Option<(u16, Socket)>>>,
     /// How far behind Soloist's position the sound is, in our audio route.
     audio_delay_ms: Arc<AtomicU32>,
 }
@@ -174,9 +175,9 @@ impl Client {
             } if device_id.is_some() && device_id == &device.id => {
                 let commands = commands(request)?;
                 let result = async {
-                    let _guard = self.serial.lock().await;
+                    let mut conn = self.conn.lock().await;
                     for command in commands {
-                        self.rpc_unlocked(port, command, None).await?;
+                        self.rpc_unlocked(&mut conn, port, command, None).await?;
                     }
                     Ok(())
                 }
@@ -187,48 +188,133 @@ impl Client {
                     result,
                 })
             }
+            ApiRequest::ShufflePlay {
+                device_id,
+                play,
+                shuffle,
+            } if device_id.is_some() && device_id == &device.id => {
+                let play_cmd = play_command(play)?;
+                let result = async {
+                    let mut conn = self.conn.lock().await;
+                    let shuffle_cmd = json!({"command":"set_shuffle", "enabled":shuffle});
+                    match self
+                        .rpc_unlocked(&mut conn, port, shuffle_cmd.clone(), None)
+                        .await
+                    {
+                        Ok(_) => {
+                            self.rpc_unlocked(&mut conn, port, play_cmd, None).await?;
+                        }
+                        Err(_) => {
+                            self.rpc_unlocked(&mut conn, port, play_cmd, None).await?;
+                            if (!*shuffle || play.context_uri.is_some())
+                                && let Err(error) =
+                                    self.rpc_unlocked(&mut conn, port, shuffle_cmd, None).await
+                            {
+                                log::warn!("Soloist shuffle after starting failed: {error}");
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                .await
+                .map_err(failure);
+                Some(ApiResponse::Remote {
+                    action: RemoteAction::Play,
+                    result,
+                })
+            }
             // Adding remains on the existing serialized queue writer, so an
             // album and a single addition cannot overtake one another.
             _ => None,
         }
     }
     async fn rpc(&self, port: u16, body: Value, response_type: Option<&str>) -> Result<Value> {
-        let _guard = self.serial.lock().await;
-        self.rpc_unlocked(port, body, response_type).await
+        let mut conn = self.conn.lock().await;
+        self.rpc_unlocked(&mut conn, port, body, response_type).await
     }
     async fn rpc_unlocked(
         &self,
+        conn: &mut Option<(u16, Socket)>,
         port: u16,
         body: Value,
         response_type: Option<&str>,
     ) -> Result<Value> {
         if self.endpoint.read().unwrap_or_else(|e| e.into_inner()).port != Some(port) {
+            *conn = None;
             bail!("Soloist restarted before this command could be sent");
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let mut socket = connect(port).await?;
-            send(&mut socket, body.clone()).await?;
-            loop {
-                let response = receive(&mut socket).await?;
-                let kind = response["type"].as_str().unwrap_or_default();
-                if kind == "error" {
-                    bail!("Soloist refused this command. Check its connection and try again.");
+        if conn.as_ref().is_some_and(|(bound, _)| *bound != port) {
+            *conn = None;
+        }
+        for attempt in 0..2 {
+            let reused = conn.is_some();
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let (_, socket) = match conn.as_mut() {
+                    Some(existing) => existing,
+                    None => {
+                        let created = connect(port).await?;
+                        conn.insert((port, created))
+                    }
+                };
+                send(socket, body.clone()).await?;
+                loop {
+                    let response = receive(socket).await?;
+                    let kind = response["type"].as_str().unwrap_or_default();
+                    if kind == "error" {
+                        return Ok(response);
+                    }
+                    if response_type == Some(kind)
+                        || (response_type.is_none()
+                            && kind == "command_result"
+                            && response["command"] == body["command"])
+                    {
+                        return Ok(response);
+                    }
                 }
-                if response_type == Some(kind)
-                    || (response_type.is_none()
-                        && kind == "command_result"
-                        && response["command"] == body["command"])
-                {
+            })
+            .await;
+            match result {
+                Ok(Ok(response)) => {
+                    if response["type"] == "error" {
+                        bail!("Soloist refused this command. Check its connection and try again.");
+                    }
                     return Ok(response);
                 }
+                Ok(Err(error)) if reused && attempt == 0 => {
+                    log::debug!("Soloist command socket dropped ({error}); reconnecting");
+                    *conn = None;
+                }
+                Ok(Err(error)) => {
+                    *conn = None;
+                    return Err(error);
+                }
+                Err(_) => {
+                    *conn = None;
+                    bail!("Soloist did not answer in time");
+                }
             }
-        })
-        .await
-        .context("Soloist did not answer in time")?
+        }
+        unreachable!("loop returns within two attempts")
     }
 }
 fn failure(error: anyhow::Error) -> ApiError {
     ApiError::Network(error.to_string())
+}
+
+fn play_command(play: &crate::api::PlayRequest) -> Option<Value> {
+    if play.offset_uri.is_some() || play.offset_position.is_some() || play.position_ms != 0 {
+        return None;
+    }
+    if play.context_uri.is_none() && play.uris.len() == 1 {
+        Some(json!({"command":"play", "uri":play.uris[0]}))
+    } else if let Some(context_uri) = &play.context_uri
+        && play.uris.is_empty()
+    {
+        Some(json!({"command":"play", "uri":context_uri}))
+    } else {
+        // Preserve context, ordering and selected occurrence.
+        None
+    }
 }
 
 fn commands(request: &ApiRequest) -> Option<Vec<Value>> {
@@ -245,8 +331,22 @@ fn commands(request: &ApiRequest) -> Option<Vec<Value>> {
         return None;
     };
     let command = match action {
+        // An output switch kept the item but reset its clock. These two
+        // commands share the command socket and complete in order.
+        RemoteAction::Play if play.is_none() && *position_ms > 0 => {
+            return Some(vec![
+                json!({"command":"seek", "position_ms":position_ms}),
+                json!({"command":"play"}),
+            ]);
+        }
         RemoteAction::Play if play.is_none() => json!({"command":"play"}),
-        RemoteAction::Play => return None, // Preserve context, ordering and selected occurrence.
+        RemoteAction::Play => play_command(play.as_ref()?)?,
+        RemoteAction::Pause if *position_ms > 0 => {
+            return Some(vec![
+                json!({"command":"pause"}),
+                json!({"command":"seek", "position_ms":position_ms}),
+            ]);
+        }
         RemoteAction::Pause => json!({"command":"pause"}),
         RemoteAction::Next => json!({"command":"skip_next"}),
         RemoteAction::Previous => json!({"command":"skip_prev"}),
@@ -359,15 +459,8 @@ fn item(entity: &Value) -> Option<PlayableItem> {
         _ => None,
     }
 }
-fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<PlaybackState> {
-    let active = state["is_active"]
-        .as_bool()
-        .context("Missing Soloist activity state")?;
-    device.is_active = active;
-    device.volume_percent = state["volume"].as_u64().map(|v| v.min(100) as u8);
-    let context = &state["context"];
-    let position = &state["position"];
-    let position_ms = position["position_ms"].as_u64().unwrap_or(0);
+fn position_ms(position: &Value, delay_ms: u32) -> Option<u32> {
+    let position_ms = position["position_ms"].as_u64()?;
     let at = position["timestamp_ms"].as_u64().unwrap_or(0);
     let speed = position["speed"].as_f64().unwrap_or(0.0).clamp(0.0, 4.0);
     let now_ms = std::time::SystemTime::now()
@@ -386,11 +479,90 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
     } else {
         advanced
     };
+    Some(heard.min(u32::MAX as u64) as u32)
+}
+
+/// An omitted or malformed flag leaves startup authentication unknown.
+pub(super) fn reported_login(message: &Value) -> Option<bool> {
+    (message["type"] == "auth_state")
+        .then(|| message["logged_in"].as_bool())
+        .flatten()
+}
+
+pub(super) fn event_position(message: &Value) -> Option<u32> {
+    position_ms(&message["position"], 0).or_else(|| position_ms(message, 0))
+}
+
+/// Soloist sends partial events between full playback states.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct OutputPlayback {
+    pub uri: Option<String>,
+    pub position_ms: Option<u32>,
+    pub playing: bool,
+}
+
+#[cfg(any(windows, test))]
+impl OutputPlayback {
+    pub fn observe(&mut self, message: &Value) {
+        if message["is_active"] == false {
+            *self = Self::default();
+            return;
+        }
+        if message.get("item").is_some() {
+            let next = message["item"]["uri"].as_str().map(str::to_owned);
+            if next != self.uri {
+                self.position_ms = None;
+                self.uri = next;
+            }
+        }
+        if let Some(position) = event_position(message) {
+            self.position_ms = Some(position);
+        }
+        if let Some(status) = message["status"].as_str() {
+            self.playing = matches!(status, "playing" | "buffering");
+        }
+    }
+
+    /// A separate socket prevents a queued state from before the pause being
+    /// mistaken for the answer. Keep the last event if the child is unresponsive.
+    pub async fn freeze(&mut self, port: u16) {
+        async fn state(socket: &mut Socket) -> Result<Value> {
+            send(socket, json!({"command":"get_state"})).await?;
+            loop {
+                let message = receive(socket).await?;
+                if message["type"] == "playback_state" { return Ok(message); }
+            }
+        }
+        let mut was_playing = self.playing;
+        let _ = tokio::time::timeout(Duration::from_millis(400), async {
+            let mut socket = connect(port).await?;
+            if !was_playing {
+                self.observe(&state(&mut socket).await?);
+                was_playing = self.playing;
+            }
+            if was_playing {
+                send(&mut socket, json!({"command":"pause"})).await?;
+                self.observe(&state(&mut socket).await?);
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await;
+        self.playing = was_playing;
+    }
+}
+
+fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<PlaybackState> {
+    let active = state["is_active"]
+        .as_bool()
+        .context("Missing Soloist activity state")?;
+    device.is_active = active;
+    device.volume_percent = state["volume"].as_u64().map(|v| v.min(100) as u8);
+    let context = &state["context"];
     Ok(PlaybackState {
         device: Some(device),
         item: item(&state["item"]),
         is_playing: active && state["status"] == "playing",
-        progress_ms: Some(heard.min(u32::MAX as u64) as u32),
+        progress_ms: Some(position_ms(&state["position"], delay_ms).unwrap_or_default()),
         context: context["uri"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -645,5 +817,242 @@ mod tests {
                 .is_none()
         );
         server.await.unwrap();
+    }
+    #[test]
+    fn only_an_explicit_auth_state_reports_logout() {
+        assert_eq!(reported_login(&json!({"type":"auth_state"})), None);
+        assert_eq!(
+            reported_login(&json!({"type":"auth_state","logged_in":null})),
+            None
+        );
+        assert_eq!(
+            reported_login(&json!({"type":"playback_state","logged_in":false})),
+            None
+        );
+        assert_eq!(
+            reported_login(&json!({"type":"auth_state","logged_in":false})),
+            Some(false)
+        );
+        assert_eq!(
+            reported_login(&json!({"type":"auth_state","logged_in":true})),
+            Some(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn output_capture_preserves_pre_pause_intent_and_uses_the_frozen_clock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for expected in ["pause", "get_state"] {
+                let message = socket.next().await.unwrap().unwrap();
+                let command: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(command["command"], expected);
+            }
+            socket
+                .send(Message::Text(
+                    json!({"type":"playback_state", "status":"paused",
+                        "item":{"uri":"spotify:track:a"}, "position":{"position_ms":42_050}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let mut playback = OutputPlayback::default();
+        playback.observe(&json!({"status":"playing","item":{"uri":"spotify:track:a"}}));
+        playback.observe(&json!({"type":"position_sync","position_ms":40_000}));
+        playback.freeze(port).await;
+        server.await.unwrap();
+        assert_eq!(playback.uri.as_deref(), Some("spotify:track:a"));
+        assert_eq!(playback.position_ms, Some(42_050));
+        assert!(playback.playing);
+        let mut request = remote(RemoteAction::Play);
+        if let ApiRequest::Remote { position_ms, .. } = &mut request {
+            *position_ms = 42_050;
+        }
+        assert_eq!(
+            commands(&request).unwrap(),
+            vec![
+                json!({"command":"seek","position_ms":42_050}),
+                json!({"command":"play"})
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn single_uri_play_uses_soloist_ws_unless_offset_or_position_is_present() {
+        let client = Client::default();
+        client.listening(Some(12345));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        let mut single_track = remote(RemoteAction::Play);
+        if let ApiRequest::Remote { play, .. } = &mut single_track {
+            *play = Some(crate::api::PlayRequest::tracks(vec![
+                "spotify:track:only".into(),
+            ]));
+        }
+        assert_eq!(
+            commands(&single_track).unwrap(),
+            vec![json!({"command":"play","uri":"spotify:track:only"})]
+        );
+        let mut plain_context = remote(RemoteAction::Play);
+        if let ApiRequest::Remote { play, .. } = &mut plain_context {
+            *play = Some(crate::api::PlayRequest::context("spotify:album:a"));
+        }
+        assert_eq!(
+            commands(&plain_context).unwrap(),
+            vec![json!({"command":"play","uri":"spotify:album:a"})]
+        );
+        let mut resumed_track = remote(RemoteAction::Play);
+        if let ApiRequest::Remote { play, .. } = &mut resumed_track {
+            let mut pr = crate::api::PlayRequest::tracks(vec!["spotify:episode:e".into()]);
+            pr.position_ms = 12_000;
+            *play = Some(pr);
+        }
+        assert!(commands(&resumed_track).is_none());
+    }
+    #[tokio::test]
+    async fn persistent_command_socket_reuses_and_recovers_on_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            // Connection 1 handles two RPCs on the same socket, then closes.
+            let (stream, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for expected in ["pause", "skip_next"] {
+                let msg = socket.next().await.unwrap().unwrap();
+                let cmd: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert_eq!(cmd["command"], expected);
+                socket
+                    .send(Message::Text(
+                        json!({"type":"command_result","command":expected})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let _ = socket.close(None).await;
+
+            // Connection 2 accepts after the pooled connection dropped.
+            let (stream, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let msg = socket.next().await.unwrap().unwrap();
+            let cmd: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(cmd["command"], "play");
+            socket
+                .send(Message::Text(
+                    json!({"type":"command_result","command":"play"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let client = Client::default();
+        client.listening(Some(port));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        assert!(matches!(
+            client.dispatch(&remote(RemoteAction::Pause)).await,
+            Some(ApiResponse::Remote { result: Ok(()), .. })
+        ));
+        assert!(matches!(
+            client.dispatch(&remote(RemoteAction::Next)).await,
+            Some(ApiResponse::Remote { result: Ok(()), .. })
+        ));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Give server loop a brief moment to close conn 1 cleanly before next RPC.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(
+            client.dispatch(&remote(RemoteAction::Play)).await,
+            Some(ApiResponse::Remote { result: Ok(()), .. })
+        ));
+        server.await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shuffle_play_routes_plain_context_over_soloist_ws_and_retries_restricted_shuffle() {
+        for initial_error in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut seen = Vec::new();
+                let expected = if initial_error { 3 } else { 2 };
+                for idx in 0..expected {
+                    let msg = socket.next().await.unwrap().unwrap();
+                    let cmd: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    let name = cmd["command"].as_str().unwrap().to_string();
+                    seen.push((name.clone(), cmd));
+                    let reply = if initial_error && idx == 0 {
+                        json!({"type":"error","command":name})
+                    } else {
+                        json!({"type":"command_result","command":name})
+                    };
+                    socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                seen
+            });
+
+            let client = Client::default();
+            client.listening(Some(port));
+            client.bind(Some(Device {
+                id: Some("soloist".into()),
+                ..Default::default()
+            }));
+            let req = ApiRequest::ShufflePlay {
+                device_id: Some("soloist".into()),
+                play: crate::api::PlayRequest::context("spotify:playlist:mix"),
+                shuffle: true,
+            };
+            assert!(matches!(
+                client.dispatch(&req).await,
+                Some(ApiResponse::Remote {
+                    action: RemoteAction::Play,
+                    result: Ok(()),
+                })
+            ));
+            let seen = server.await.unwrap();
+            if initial_error {
+                assert_eq!(seen[0].0, "set_shuffle");
+                assert_eq!(seen[1].0, "play");
+                assert_eq!(seen[1].1["uri"], "spotify:playlist:mix");
+                assert_eq!(seen[2].0, "set_shuffle");
+            } else {
+                assert_eq!(seen[0].0, "set_shuffle");
+                assert_eq!(seen[1].0, "play");
+                assert_eq!(seen[1].1["uri"], "spotify:playlist:mix");
+            }
+
+            let mut offset_play = crate::api::PlayRequest::context("spotify:playlist:mix");
+            offset_play.offset_position = Some(2);
+            let offset_req = ApiRequest::ShufflePlay {
+                device_id: Some("soloist".into()),
+                play: offset_play,
+                shuffle: true,
+            };
+            assert!(client.dispatch(&offset_req).await.is_none());
+        }
     }
 }

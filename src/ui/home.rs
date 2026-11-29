@@ -45,9 +45,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let greeting = crate::util::greeting(app.locale);
     ui.horizontal(|ui| {
         theme::text(ui, greeting.as_ref(), theme::bold(30.0), palette.text);
-        if app.home.filter == HomeFilter::All {
+        let is_glass = matches!(
+            app.settings.theme,
+            crate::settings::ThemeChoice::Glass
+                | crate::settings::ThemeChoice::SpotifastModern
+        ) && app.settings.custom_theme.is_none();
+        if app.home.filter == HomeFilter::All || is_glass {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                home_layout_controls(app, ui);
+                if app.home.filter == HomeFilter::All {
+                    home_layout_controls(app, ui);
+                }
+                if is_glass {
+                    glass_strength_control(app, ui);
+                }
             });
         }
     });
@@ -102,6 +112,88 @@ fn home_layout_controls(app: &mut App, ui: &mut egui::Ui) {
     {
         app.actions.push(Action::ResetHomeShelfOrder);
     }
+}
+
+fn glass_strength_control(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let mut percent = app.settings.glass_strength;
+    let min = crate::theme::glass::MIN_PERCENT;
+    let max = crate::theme::glass::MAX_PERCENT;
+    let label = gettext(locale, "Glass opacity");
+    let compact = ui.ctx().content_rect().width() < 720.0 || ui.available_width() < 260.0;
+
+    if compact {
+        let chip_label = format!("{percent}%");
+        let resp = theme::accent_chip(ui, &palette, &chip_label, false)
+            .on_hover_text(label.as_ref());
+        egui::Popup::from_toggle_button_response(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(widgets::menu_frame(&palette))
+            .align(egui::RectAlign::BOTTOM_END)
+            .show(|ui| {
+                ui.set_min_width(190.0);
+                theme::text(ui, label.as_ref(), theme::semibold(12.5), palette.text);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let slider = ui.add(
+                        egui::Slider::new(&mut percent, min..=max)
+                            .step_by(5.0)
+                            .show_value(false),
+                    );
+                    let rect = ui.allocate_exact_size(vec2(38.0, 16.0), Sense::hover()).0;
+                    let painter = ui.painter();
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{percent}%"),
+                        theme::semibold(12.0),
+                        palette.accent,
+                    );
+                    if slider.changed() {
+                        app.actions.push(Action::SetGlassStrength(percent));
+                    }
+                });
+            });
+        return;
+    }
+
+    egui::Frame::new()
+        .fill(palette.surface.gamma_multiply(0.8))
+        .stroke(egui::Stroke::new(1.0, palette.outline))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.scope(|ui| {
+                let style = ui.style_mut();
+                style.spacing.slider_width = 88.0;
+                style.visuals.selection.bg_fill = palette.accent;
+                style.visuals.slider_trailing_fill = true;
+                style.visuals.widgets.inactive.bg_fill = palette.surface_hover;
+                style.visuals.widgets.hovered.bg_fill = palette.accent;
+                style.visuals.widgets.active.bg_fill = palette.accent;
+                let slider = ui
+                    .add(
+                        egui::Slider::new(&mut percent, min..=max)
+                            .step_by(5.0)
+                            .show_value(false),
+                    )
+                    .on_hover_text(label.as_ref());
+                if slider.changed() {
+                    app.actions.push(Action::SetGlassStrength(percent));
+                }
+            });
+            let rect = ui.allocate_exact_size(vec2(38.0, 16.0), Sense::hover()).0;
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{percent}%"),
+                theme::semibold(11.5),
+                palette.accent,
+            );
+            theme::text(ui, label.as_ref(), theme::regular(11.5), palette.secondary);
+        });
 }
 
 fn shelf_title_key(id: HomeShelfId) -> &'static str {
@@ -1300,6 +1392,19 @@ fn bento_widget_card(
                                 .push(Action::SetHomeBentoWidget(bento_cycle_mode(mode, step)));
                         }
                     }
+                    if mode == BentoWidgetMode::Pulse {
+                        ui.add_space(8.0);
+                        if theme::link(
+                            ui,
+                            &*gettext(locale, "Listening stats"),
+                            theme::medium(11.5),
+                            palette.accent,
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::Open(Page::ListeningStats));
+                        }
+                    }
                 });
             });
             ui.add_space(10.0);
@@ -1731,7 +1836,20 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
     let today = jiff::Zoned::now().date();
-    let (today_count, today_ms) = app.today_play_stats(today);
+    let show_yesterday = app.pulse_yesterday;
+    let (day_label, (day_count, day_ms), day_tooltip) = if show_yesterday {
+        (
+            gettext(locale, "Yesterday"),
+            app.yesterday_play_stats(today),
+            gettext(locale, "Click to show today."),
+        )
+    } else {
+        (
+            gettext(locale, "Today (all songs)"),
+            app.today_play_stats(today),
+            gettext(locale, "Click to show yesterday."),
+        )
+    };
     let pulse_range = app.settings.home.pulse_range;
     let (second_label, second_count, second_detail, second_tooltip) = match pulse_range {
         crate::settings::PulseRange::ThisWeek => {
@@ -1761,34 +1879,30 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.x = 10.0;
         let stats = [
             (
-                gettext(locale, "Today (all songs)"),
-                format!("{}", today_count),
-                if today_ms > 0 {
-                    crate::util::format_total_ms(locale, today_ms)
+                day_label,
+                format!("{}", day_count),
+                if day_ms > 0 {
+                    crate::util::format_total_ms(locale, day_ms)
                 } else {
                     gettext(locale, "Plays").into_owned()
                 },
-                None,
+                day_tooltip,
+                true,
+                !show_yesterday,
             ),
             (
                 second_label,
                 format!("{}", second_count),
                 second_detail,
-                Some(second_tooltip),
+                second_tooltip,
+                false,
+                pulse_range == crate::settings::PulseRange::ThisWeek,
             ),
         ];
-        for (label, value, detail, toggle_hint) in stats {
-            let clickable = toggle_hint.is_some();
-            let (rect, resp) = ui.allocate_exact_size(
-                vec2(tile_w, 64.0),
-                if clickable {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
+        for (label, value, detail, toggle_hint, is_day_tile, first_dot_active) in stats {
+            let (rect, resp) = ui.allocate_exact_size(vec2(tile_w, 64.0), Sense::click());
             if ui.is_rect_visible(rect) {
-                let bg_alpha = if clickable && resp.hovered() { 0.85 } else { 0.5 };
+                let bg_alpha = if resp.hovered() { 0.85 } else { 0.5 };
                 ui.painter().rect_filled(
                     rect,
                     CornerRadius::same(10),
@@ -1799,7 +1913,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                     CornerRadius::same(10),
                     egui::Stroke::new(
                         1.0,
-                        if clickable && resp.hovered() {
+                        if resp.hovered() {
                             palette.accent.gamma_multiply(0.7)
                         } else {
                             palette.outline.gamma_multiply(0.6)
@@ -1808,7 +1922,7 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                     egui::StrokeKind::Inside,
                 );
                 let left_x = rect.left() + 12.0;
-                let right_x = rect.right() - if clickable { 26.0 } else { 12.0 };
+                let right_x = rect.right() - 26.0;
                 let label_clip = Rect::from_min_max(
                     pos2(left_x, rect.top()),
                     pos2(right_x.max(left_x + 20.0), rect.top() + 30.0),
@@ -1822,29 +1936,26 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                     theme::medium(11.5),
                     palette.secondary,
                 );
-                if clickable {
-                    let active_week = pulse_range == crate::settings::PulseRange::ThisWeek;
-                    let d1_pos = pos2(rect.right() - 18.0, rect.top() + 18.0);
-                    let d2_pos = pos2(rect.right() - 11.0, rect.top() + 18.0);
-                    ui.painter().circle_filled(
-                        d1_pos,
-                        if active_week { 2.8 } else { 2.0 },
-                        if active_week {
-                            palette.accent
-                        } else {
-                            palette.secondary.gamma_multiply(0.45)
-                        },
-                    );
-                    ui.painter().circle_filled(
-                        d2_pos,
-                        if active_week { 2.0 } else { 2.8 },
-                        if active_week {
-                            palette.secondary.gamma_multiply(0.45)
-                        } else {
-                            palette.accent
-                        },
-                    );
-                }
+                let d1_pos = pos2(rect.right() - 18.0, rect.top() + 18.0);
+                let d2_pos = pos2(rect.right() - 11.0, rect.top() + 18.0);
+                ui.painter().circle_filled(
+                    d1_pos,
+                    if first_dot_active { 2.8 } else { 2.0 },
+                    if first_dot_active {
+                        palette.accent
+                    } else {
+                        palette.secondary.gamma_multiply(0.45)
+                    },
+                );
+                ui.painter().circle_filled(
+                    d2_pos,
+                    if first_dot_active { 2.0 } else { 2.8 },
+                    if first_dot_active {
+                        palette.secondary.gamma_multiply(0.45)
+                    } else {
+                        palette.accent
+                    },
+                );
                 let val_galley =
                     ui.painter()
                         .layout_no_wrap(value, theme::bold(20.0), palette.accent);
@@ -1869,11 +1980,13 @@ fn bento_pulse(app: &mut App, ui: &mut egui::Ui) {
                     );
                 }
             }
-            if let Some(hint) = toggle_hint {
-                let resp = resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(hint.as_ref());
-                if resp.clicked() {
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(toggle_hint.as_ref());
+            if resp.clicked() {
+                if is_day_tile {
+                    app.actions.push(Action::ToggleHomePulseDay);
+                } else {
                     app.actions
                         .push(Action::SetHomePulseRange(pulse_range.toggled()));
                 }
@@ -3212,6 +3325,20 @@ fn podcasts_filter_view(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn top_filter_view(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        if theme::soft_button(
+            ui,
+            &app.palette,
+            Some(Icon::TrendingUp),
+            &gettext(app.locale, "Listening stats"),
+            false,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::Open(Page::ListeningStats));
+        }
+    });
+    ui.add_space(10.0);
     top_artists(app, ui);
     top_tracks(app, ui);
 }

@@ -4449,6 +4449,129 @@ msgstr "최근 7일"
 msgid "Calculated from your listening over the last 7 days."
 msgstr "최근 7일간의 감상 기록으로 계산합니다."
 
+msgid "Yesterday"
+msgstr "어제"
+
+msgid "Last week"
+msgstr "지난주"
+
+msgid "Calculated from your listening today."
+msgstr "오늘 감상 기록으로 계산합니다."
+
+msgid "Calculated from your listening yesterday."
+msgstr "어제 감상 기록으로 계산합니다."
+
+msgid "Calculated from your listening this week (Monday to Sunday)."
+msgstr "이번 주(월요일~일요일) 감상 기록으로 계산합니다."
+
+msgid "Glass opacity"
+msgstr "유리 불투명도"
+
+msgid "Click to show yesterday."
+msgstr "어제를 보려면 클릭하세요."
+
+msgid "Click to show today."
+msgstr "오늘을 보려면 클릭하세요."
+
+msgid "Listening stats"
+msgstr "감상 통계"
+
+msgid "No plays in this period"
+msgstr "이 기간의 재생 기록이 없습니다"
+
+msgid "Play music to see your listening insights here."
+msgstr "음악을 재생하면 여기에서 감상 통계를 확인할 수 있습니다."
+
+msgid "Mon"
+msgstr "월"
+
+msgid "Tue"
+msgstr "화"
+
+msgid "Wed"
+msgstr "수"
+
+msgid "Thu"
+msgstr "목"
+
+msgid "Fri"
+msgstr "금"
+
+msgid "Sat"
+msgstr "토"
+
+msgid "Sun"
+msgstr "일"
+
+msgid "0 min"
+msgstr "0분"
+
+msgid "{delta}% vs previous"
+msgstr "이전 대비 {delta}%"
+
+msgid "Local history"
+msgstr "로컬 기록"
+
+msgid "Artists / Songs"
+msgstr "아티스트 / 곡"
+
+msgid "{days}d"
+msgstr "{days}일"
+
+msgid "Peak: {hour}"
+msgstr "피크: {hour}"
+
+msgid "Streak"
+msgstr "연속 기록"
+
+msgid "Listening time"
+msgstr "감상 시간"
+
+msgid "Total plays"
+msgstr "총 재생 수"
+
+msgid "Variety"
+msgstr "다양성"
+
+msgid "Weekly activity (Mon-Sun)"
+msgstr "주간 활동 (월-일)"
+
+msgid "Top artists"
+msgstr "인기 아티스트"
+
+msgid "Listening by time of day"
+msgstr "시간대별 감상"
+
+msgid "Morning (06-11)"
+msgstr "아침 (06-11)"
+
+msgid "Afternoon (12-17)"
+msgstr "오후 (12-17)"
+
+msgid "Evening (18-23)"
+msgstr "저녁 (18-23)"
+
+msgid "Night (00-05)"
+msgstr "밤 (00-05)"
+
+msgid "Top albums"
+msgstr "인기 앨범"
+
+#. Translators: Badge for the beginning of locally recorded listening history. {date} is a full day, localized month, and year.
+#: src/ui/stats.rs
+#, rust-format
+msgid "Spotifast history since {date}"
+msgstr "Spotifast history since {date}"
+
+#: src/ui/stats.rs
+msgid "Still connecting to Spotify"
+msgstr "Still connecting to Spotify"
+
+#. Translators: Status shown while Soloist is taking longer than expected to connect.
+#: src/ui/stats.rs
+msgid "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+msgstr "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+
 #~ msgid "3. Pair once in Spotify"
 #~ msgstr "3. Spotify에서 한 번 페어링"
 

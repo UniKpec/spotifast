@@ -28,6 +28,8 @@ pub const EDGE: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
 const CORAL: Color32 = Color32::from_rgb(0xff, 0x63, 0x63);
 const VIOLET: Color32 = Color32::from_rgb(0x6e, 0x56, 0xcf);
 const BLUE: Color32 = Color32::from_rgb(0x2f, 0x6b, 0xff);
+const DEEP_EMERALD: Color32 = Color32::from_rgb(0x10, 0x57, 0x3a);
+const COOL_SLATE: Color32 = Color32::from_rgb(0x38, 0x50, 0x66);
 /// The base's top, a shade above the window it fades into.
 const BASE_TOP: Color32 = Color32::from_rgb(0x10, 0x10, 0x15);
 
@@ -104,6 +106,37 @@ fn pools(lead: Color32, strength: f32) -> [Pool; 3] {
     })
 }
 
+fn palette_pools(lead: Color32, strength: f32, palette: &Palette) -> [Pool; 3] {
+    if palette.accent != CORAL {
+        [
+            Pool {
+                center: [0.70, -0.10],
+                radii: [0.80, 0.70],
+                color: lead,
+                strength: 0.44,
+            },
+            Pool {
+                center: [0.02, 0.62],
+                radii: [0.55, 0.65],
+                color: DEEP_EMERALD,
+                strength: 0.36,
+            },
+            Pool {
+                center: [0.98, 1.08],
+                radii: [0.50, 0.45],
+                color: COOL_SLATE,
+                strength: 0.24,
+            },
+        ]
+        .map(|pool| Pool {
+            strength: (pool.strength * strength).min(1.0),
+            ..pool
+        })
+    } else {
+        pools(lead, strength)
+    }
+}
+
 /// A cover's colour made bright enough to glow: the album-art tint is
 /// softened to sit behind text, so its hue is kept and its brightest
 /// channel lifted. A grey cover gives the coral back.
@@ -176,8 +209,20 @@ fn base_mesh(rect: Rect, bottom: Color32) -> Mesh {
 }
 
 /// The lead pool's colour, eased toward the cover's (or the coral).
-fn eased_lead(ctx: &egui::Context, art: Option<Color32>) -> Color32 {
-    let target = art.map_or(CORAL, vivid);
+fn eased_lead(ctx: &egui::Context, palette: &Palette, art: Option<Color32>) -> Color32 {
+    let fallback = if palette.accent != CORAL {
+        palette.accent
+    } else {
+        CORAL
+    };
+    let target = art.map_or(fallback, |cover| {
+        let colour = vivid(cover);
+        if fallback != CORAL && colour == CORAL {
+            fallback
+        } else {
+            colour
+        }
+    });
     let [r, g, b, _] = target.to_srgba_unmultiplied();
     let seconds = crate::motion::seconds(ctx, GLOW_FADE_SECONDS);
     let channel = |axis: &'static str, value: u8| {
@@ -201,7 +246,11 @@ pub fn backdrop(ui: &egui::Ui, palette: &Palette, art: Option<Color32>) {
     let rect = ui.max_rect();
     let painter = ui.painter();
     painter.add(base_mesh(rect, palette.window));
-    for pool in pools(eased_lead(ui.ctx(), art), palette.glass_strength) {
+    for pool in palette_pools(
+        eased_lead(ui.ctx(), palette, art),
+        palette.glass_strength,
+        palette,
+    ) {
         painter.add(pool_mesh(rect, pool));
     }
 }

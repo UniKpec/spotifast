@@ -552,6 +552,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         {
                             app.actions.push(Action::Open(Page::UserProfile(user_id)));
                         }
+                        if super::widgets::menu_item(
+                            ui,
+                            &palette,
+                            Some(Icon::TrendingUp),
+                            &gettext(locale, "Listening stats"),
+                        ) {
+                            app.actions.push(Action::Open(Page::ListeningStats));
+                        }
                         let private_label = if app.is_private_session() {
                             gettext(locale, "End private session")
                         } else {

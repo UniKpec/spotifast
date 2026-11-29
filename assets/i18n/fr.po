@@ -4574,6 +4574,129 @@ msgstr "7 derniers jours"
 msgid "Calculated from your listening over the last 7 days."
 msgstr "Calculé d’après vos écoutes des 7 derniers jours."
 
+msgid "Yesterday"
+msgstr "Hier"
+
+msgid "Last week"
+msgstr "La semaine dernière"
+
+msgid "Calculated from your listening today."
+msgstr "Calculé d’après vos écoutes d’aujourd’hui."
+
+msgid "Calculated from your listening yesterday."
+msgstr "Calculé d’après vos écoutes d’hier."
+
+msgid "Calculated from your listening this week (Monday to Sunday)."
+msgstr "Calculé d’après vos écoutes cette semaine (du lundi au dimanche)."
+
+msgid "Glass opacity"
+msgstr "Opacité du verre"
+
+msgid "Click to show yesterday."
+msgstr "Cliquer pour afficher hier."
+
+msgid "Click to show today."
+msgstr "Cliquer pour afficher aujourd’hui."
+
+msgid "Listening stats"
+msgstr "Statistiques d’écoute"
+
+msgid "No plays in this period"
+msgstr "Aucune écoute sur cette période"
+
+msgid "Play music to see your listening insights here."
+msgstr "Écoutez de la musique pour voir vos statistiques ici."
+
+msgid "Mon"
+msgstr "Lun"
+
+msgid "Tue"
+msgstr "Mar"
+
+msgid "Wed"
+msgstr "Mer"
+
+msgid "Thu"
+msgstr "Jeu"
+
+msgid "Fri"
+msgstr "Ven"
+
+msgid "Sat"
+msgstr "Sam"
+
+msgid "Sun"
+msgstr "Dim"
+
+msgid "0 min"
+msgstr "0 min"
+
+msgid "{delta}% vs previous"
+msgstr "{delta}% par rapport à la période précédente"
+
+msgid "Local history"
+msgstr "Historique local"
+
+msgid "Artists / Songs"
+msgstr "Artistes / Titres"
+
+msgid "{days}d"
+msgstr "{days} j"
+
+msgid "Peak: {hour}"
+msgstr "Pic : {hour}"
+
+msgid "Streak"
+msgstr "Série"
+
+msgid "Listening time"
+msgstr "Temps d’écoute"
+
+msgid "Total plays"
+msgstr "Total des écoutes"
+
+msgid "Variety"
+msgstr "Variété"
+
+msgid "Weekly activity (Mon-Sun)"
+msgstr "Activité hebdomadaire (Lun-Dim)"
+
+msgid "Top artists"
+msgstr "Meilleurs artistes"
+
+msgid "Listening by time of day"
+msgstr "Écoute par moment de la journée"
+
+msgid "Morning (06-11)"
+msgstr "Matin (06-11)"
+
+msgid "Afternoon (12-17)"
+msgstr "Après-midi (12-17)"
+
+msgid "Evening (18-23)"
+msgstr "Soirée (18-23)"
+
+msgid "Night (00-05)"
+msgstr "Nuit (00-05)"
+
+msgid "Top albums"
+msgstr "Meilleurs albums"
+
+#. Translators: Badge for the beginning of locally recorded listening history. {date} is a full day, localized month, and year.
+#: src/ui/stats.rs
+#, rust-format
+msgid "Spotifast history since {date}"
+msgstr "Spotifast history since {date}"
+
+#: src/ui/stats.rs
+msgid "Still connecting to Spotify"
+msgstr "Still connecting to Spotify"
+
+#. Translators: Status shown while Soloist is taking longer than expected to connect.
+#: src/ui/stats.rs
+msgid "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+msgstr "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+
 #~ msgid "3. Pair once in Spotify"
 #~ msgstr "3. Appairer une fois dans Spotify"
 

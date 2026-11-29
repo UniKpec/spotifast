@@ -4367,6 +4367,129 @@ msgstr "最近 7 天"
 msgid "Calculated from your listening over the last 7 days."
 msgstr "根據你最近 7 天的收聽記錄計算。"
 
+msgid "Yesterday"
+msgstr "昨天"
+
+msgid "Last week"
+msgstr "上週"
+
+msgid "Calculated from your listening today."
+msgstr "根據你今天的收聽記錄計算。"
+
+msgid "Calculated from your listening yesterday."
+msgstr "根據你昨天的收聽記錄計算。"
+
+msgid "Calculated from your listening this week (Monday to Sunday)."
+msgstr "根據你本週（週一至週日）的收聽記錄計算。"
+
+msgid "Glass opacity"
+msgstr "玻璃不透明度"
+
+msgid "Click to show yesterday."
+msgstr "點擊顯示昨天。"
+
+msgid "Click to show today."
+msgstr "點擊顯示今天。"
+
+msgid "Listening stats"
+msgstr "聆聽統計"
+
+msgid "No plays in this period"
+msgstr "此期間沒有播放記錄"
+
+msgid "Play music to see your listening insights here."
+msgstr "播放音樂即可在此查看你的聆聽洞察。"
+
+msgid "Mon"
+msgstr "週一"
+
+msgid "Tue"
+msgstr "週二"
+
+msgid "Wed"
+msgstr "週三"
+
+msgid "Thu"
+msgstr "週四"
+
+msgid "Fri"
+msgstr "週五"
+
+msgid "Sat"
+msgstr "週六"
+
+msgid "Sun"
+msgstr "週日"
+
+msgid "0 min"
+msgstr "0 分鐘"
+
+msgid "{delta}% vs previous"
+msgstr "較上一週期 {delta}%"
+
+msgid "Local history"
+msgstr "本機歷史"
+
+msgid "Artists / Songs"
+msgstr "藝人 / 歌曲"
+
+msgid "{days}d"
+msgstr "{days} 天"
+
+msgid "Peak: {hour}"
+msgstr "高峰：{hour}"
+
+msgid "Streak"
+msgstr "連續天數"
+
+msgid "Listening time"
+msgstr "聆聽時間"
+
+msgid "Total plays"
+msgstr "總播放次數"
+
+msgid "Variety"
+msgstr "多樣性"
+
+msgid "Weekly activity (Mon-Sun)"
+msgstr "每週聆聽分佈（週一至週日）"
+
+msgid "Top artists"
+msgstr "熱門藝人"
+
+msgid "Listening by time of day"
+msgstr "各時段聆聽分佈"
+
+msgid "Morning (06-11)"
+msgstr "上午 (06-11)"
+
+msgid "Afternoon (12-17)"
+msgstr "下午 (12-17)"
+
+msgid "Evening (18-23)"
+msgstr "晚上 (18-23)"
+
+msgid "Night (00-05)"
+msgstr "凌晨 (00-05)"
+
+msgid "Top albums"
+msgstr "熱門專輯"
+
+#. Translators: Badge for the beginning of locally recorded listening history. {date} is a full day, localized month, and year.
+#: src/ui/stats.rs
+#, rust-format
+msgid "Spotifast history since {date}"
+msgstr "Spotifast history since {date}"
+
+#: src/ui/stats.rs
+msgid "Still connecting to Spotify"
+msgstr "Still connecting to Spotify"
+
+#. Translators: Status shown while Soloist is taking longer than expected to connect.
+#: src/ui/stats.rs
+msgid "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+msgstr "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+
 #~ msgid "3. Pair once in Spotify"
 #~ msgstr "3. 在 Spotify 中配對一次"
 

@@ -4517,6 +4517,129 @@ msgstr "Son 1 hafta"
 msgid "Calculated from your listening over the last 7 days."
 msgstr "Son 7 gündeki dinlemelerinizden hesaplanır."
 
+msgid "Yesterday"
+msgstr "Dün"
+
+msgid "Last week"
+msgstr "Geçen hafta"
+
+msgid "Calculated from your listening today."
+msgstr "Bugünkü dinlemelerinizden hesaplanır."
+
+msgid "Calculated from your listening yesterday."
+msgstr "Dünkü dinlemelerinizden hesaplanır."
+
+msgid "Calculated from your listening this week (Monday to Sunday)."
+msgstr "Bu haftaki (Pazartesi'den Pazar'a) dinlemelerinizden hesaplanır."
+
+msgid "Glass opacity"
+msgstr "Saydamlık"
+
+msgid "Click to show yesterday."
+msgstr "Dünü göstermek için tıklayın."
+
+msgid "Click to show today."
+msgstr "Bugünü göstermek için tıklayın."
+
+msgid "Listening stats"
+msgstr "Dinleme istatistiklerim"
+
+msgid "No plays in this period"
+msgstr "Bu dönemde dinleme yok"
+
+msgid "Play music to see your listening insights here."
+msgstr "Dinleme istatistiklerinizi burada görmek için müzik çalın."
+
+msgid "Mon"
+msgstr "Pzt"
+
+msgid "Tue"
+msgstr "Sal"
+
+msgid "Wed"
+msgstr "Çar"
+
+msgid "Thu"
+msgstr "Per"
+
+msgid "Fri"
+msgstr "Cum"
+
+msgid "Sat"
+msgstr "Cmt"
+
+msgid "Sun"
+msgstr "Paz"
+
+msgid "0 min"
+msgstr "0 dk"
+
+msgid "{delta}% vs previous"
+msgstr "önceki döneme göre %{delta}"
+
+msgid "Local history"
+msgstr "Yerel geçmiş"
+
+msgid "Artists / Songs"
+msgstr "Sanatçı / Şarkı"
+
+msgid "{days}d"
+msgstr "{days} gün"
+
+msgid "Peak: {hour}"
+msgstr "En yoğun: {hour}"
+
+msgid "Streak"
+msgstr "Seri"
+
+msgid "Listening time"
+msgstr "Dinleme süresi"
+
+msgid "Total plays"
+msgstr "Toplam çalma"
+
+msgid "Variety"
+msgstr "Çeşitlilik"
+
+msgid "Weekly activity (Mon-Sun)"
+msgstr "Haftalık etkinlik (Pzt-Paz)"
+
+msgid "Top artists"
+msgstr "En çok dinlenen sanatçılar"
+
+msgid "Listening by time of day"
+msgstr "Günün saatlerine göre dinleme"
+
+msgid "Morning (06-11)"
+msgstr "Sabah (06-11)"
+
+msgid "Afternoon (12-17)"
+msgstr "Öğleden sonra (12-17)"
+
+msgid "Evening (18-23)"
+msgstr "Akşam (18-23)"
+
+msgid "Night (00-05)"
+msgstr "Gece (00-05)"
+
+msgid "Top albums"
+msgstr "En çok dinlenen albümler"
+
+#. Translators: Badge for the beginning of locally recorded listening history. {date} is a full day, localized month, and year.
+#: src/ui/stats.rs
+#, rust-format
+msgid "Spotifast history since {date}"
+msgstr "Spotifast geçmişi: {date} tarihinden beri"
+
+#: src/ui/stats.rs
+msgid "Still connecting to Spotify"
+msgstr "Spotify'a hâlâ bağlanılıyor"
+
+#. Translators: Status shown while Soloist is taking longer than expected to connect.
+#: src/ui/stats.rs
+msgid "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again."
+msgstr "Soloist'in Spotify'a bağlanması normalden uzun sürüyor. Ağ veya DPI ayarlarınızı kontrol edin ya da tekrar deneyin."
+
 #~ msgid "3. Pair once in Spotify"
 #~ msgstr "3. Spotify'da bir kez eşleştirin"
 

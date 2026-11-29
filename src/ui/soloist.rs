@@ -456,31 +456,35 @@ fn key(app: &mut App, ui: &mut egui::Ui, failure: Option<Failure>) {
     guide_link(app, ui);
 }
 
+fn slow_connection(locale: crate::i18n::Locale) -> (Cow<'static, str>, Cow<'static, str>) {
+    (
+        gettext(locale, "Still connecting to Spotify"),
+        gettext(
+            locale,
+            "Soloist is taking longer than usual to connect to Spotify. Check your network or DPI settings, or try again.",
+        ),
+    )
+}
+
 fn starting(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
-    heading(
-        ui,
-        &palette,
-        &gettext(locale, "Starting Soloist"),
-        &gettext(locale, "Checking your key and starting Spotify's player."),
-    );
-    ui.add_space(24.0);
-    theme::spinner(ui, 22.0, palette.accent);
-    if app.soloist_status_at.elapsed() >= SLOW {
-        ui.add_space(16.0);
-        sentence_label(
-            ui,
-            &palette,
-            &gettext(
-                locale,
-                "This is taking longer than usual. Spotify may be busy, so it's safe to wait.",
-            ),
-        );
-        ui.add_space(12.0);
+    if app.soloist_status_at.elapsed() >= crate::app::SOLOIST_PAIRING_GRACE {
+        let (title, text) = slow_connection(locale);
+        heading(ui, &palette, &title, &text);
+        ui.add_space(24.0);
         if theme::pill_button(ui, &palette, &gettext(locale, "Try again"), false).clicked() {
             app.actions.push(Action::RetrySoloist);
         }
+    } else {
+        heading(
+            ui,
+            &palette,
+            &gettext(locale, "Starting Soloist"),
+            &gettext(locale, "Checking your key and starting Spotify's player."),
+        );
+        ui.add_space(24.0);
+        theme::spinner(ui, 22.0, palette.accent);
     }
 }
 
@@ -739,6 +743,12 @@ pub fn banner(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let locale = app.locale;
+    if let Some(at) = app.soloist_output_switch_at
+        && let Some(remaining) = Duration::from_secs(6).checked_sub(at.elapsed())
+    {
+        ui.ctx().request_repaint_after(remaining);
+        return;
+    }
     let built_in = (
         gettext(locale, "Use the built-in player"),
         Action::UseBuiltInPlayer,
@@ -789,6 +799,20 @@ pub fn banner(app: &mut App, ui: &mut egui::Ui) {
                 format!("{source} {percent}%").into(),
                 true,
                 vec![],
+            )
+        }
+        Status::Starting | Status::Off
+            if app.soloist_status_at.elapsed() >= crate::app::SOLOIST_PAIRING_GRACE =>
+        {
+            let (title, text) = slow_connection(locale);
+            (
+                title,
+                text,
+                false,
+                vec![
+                    (gettext(locale, "Try again"), Action::RetrySoloist),
+                    built_in,
+                ],
             )
         }
         Status::Pairing { .. } if !app.soloist_recovering() => (

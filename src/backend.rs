@@ -2108,9 +2108,8 @@ impl Worker {
     /// Build before replacing either transport configuration. A rejected
     /// change leaves the existing connection in place and is reported to the UI.
     fn apply_proxy(&mut self, proxy: ProxyConfig) -> Result<bool, String> {
-        let client = crate::http::build_client(&proxy)?;
         let restart = self.engine_proxy != proxy.librespot_url();
-        self.http.replace(client);
+        self.http.replace_from_proxy(&proxy)?;
         crate::updates::forget_updater();
         self.engine_config.proxy = proxy;
         Ok(restart)
@@ -3246,7 +3245,7 @@ impl Worker {
                     Err(error) => {
                         log::warn!("Spotify sign-in verification will retry: {error}");
                         tokio::time::sleep(wait).await;
-                        wait = (wait * 2).min(Duration::from_secs(60));
+                        wait = (wait * 2).min(Duration::from_secs(6));
                         if !matches!(gateway.state(source), SessionState::Authorizing) {
                             let _ = commands.send(Command::SignInEnded { source, attempt });
                             return;

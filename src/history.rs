@@ -125,6 +125,9 @@ impl History {
 
     /// Writes down that `track` was played at `at`, newest first.
     pub fn record(&mut self, track: Track, at: jiff::Timestamp) {
+        if !track.uri.is_empty() {
+            *self.counts.entry(track.uri.clone()).or_default() += 1;
+        }
         self.plays.insert(
             0,
             PlayHistory {
@@ -133,8 +136,15 @@ impl History {
                 context: None,
             },
         );
-        self.plays.truncate(KEPT);
-        self.rebuild_counts();
+        while self.plays.len() > KEPT {
+            let evicted = self.plays.pop().expect("history exceeds its limit");
+            if let Some(count) = self.counts.get_mut(&evicted.track.uri) {
+                *count -= 1;
+                if *count == 0 {
+                    self.counts.remove(&evicted.track.uri);
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -155,12 +165,195 @@ pub fn week_start_monday(date: jiff::civil::Date) -> jiff::civil::Date {
         .unwrap_or(date)
 }
 
-fn play_local_date(play: &PlayHistory, tz: &jiff::tz::TimeZone) -> Option<jiff::civil::Date> {
+/// Returns `(monday, sunday)` for the local Monday-to-Sunday week containing `date`.
+pub fn week_bounds_monday(date: jiff::civil::Date) -> (jiff::civil::Date, jiff::civil::Date) {
+    let monday = week_start_monday(date);
+    let sunday = monday.checked_add(jiff::Span::new().days(6)).unwrap_or(monday);
+    (monday, sunday)
+}
+
+/// Returns `(monday, sunday)` for the calendar week immediately preceding `date`'s week.
+pub fn previous_week_bounds(date: jiff::civil::Date) -> (jiff::civil::Date, jiff::civil::Date) {
+    let monday = week_start_monday(date);
+    let prev_sunday = monday.yesterday().unwrap_or(monday);
+    (week_start_monday(prev_sunday), prev_sunday)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatsPeriod {
+    Today,
+    Yesterday,
+    #[default]
+    ThisWeek,
+    LastWeek,
+    Last4Weeks,
+    AllTime,
+}
+
+impl StatsPeriod {
+    pub const ALL: [StatsPeriod; 6] = [
+        Self::Today,
+        Self::Yesterday,
+        Self::ThisWeek,
+        Self::LastWeek,
+        Self::Last4Weeks,
+        Self::AllTime,
+    ];
+
+    pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::gettext;
+        match self {
+            Self::Today => gettext(locale, "Today"),
+            Self::Yesterday => gettext(locale, "Yesterday"),
+            Self::ThisWeek => gettext(locale, "This week"),
+            Self::LastWeek => gettext(locale, "Last week"),
+            Self::Last4Weeks => gettext(locale, "Last 4 weeks"),
+            Self::AllTime => gettext(locale, "All time"),
+        }
+    }
+
+    pub fn date_range(
+        self,
+        today: jiff::civil::Date,
+    ) -> Option<(jiff::civil::Date, jiff::civil::Date)> {
+        match self {
+            Self::Today => Some((today, today)),
+            Self::Yesterday => {
+                let y = today.yesterday().unwrap_or(today);
+                Some((y, y))
+            }
+            Self::ThisWeek => Some((week_start_monday(today), today)),
+            Self::LastWeek => Some(previous_week_bounds(today)),
+            Self::Last4Weeks => Some((
+                today
+                    .checked_sub(jiff::Span::new().days(27))
+                    .unwrap_or(today),
+                today,
+            )),
+            Self::AllTime => None,
+        }
+    }
+
+    pub fn previous_range(
+        self,
+        today: jiff::civil::Date,
+    ) -> Option<(jiff::civil::Date, jiff::civil::Date)> {
+        match self {
+            Self::Today => Self::Yesterday.date_range(today),
+            Self::Yesterday => {
+                let day = today
+                    .checked_sub(jiff::Span::new().days(2))
+                    .unwrap_or(today);
+                Some((day, day))
+            }
+            Self::ThisWeek => {
+                let (prev_mon, _) = previous_week_bounds(today);
+                let elapsed = i64::from(today.weekday().to_monday_zero_offset());
+                let prev_same = prev_mon
+                    .checked_add(jiff::Span::new().days(elapsed))
+                    .unwrap_or(prev_mon);
+                Some((prev_mon, prev_same))
+            }
+            Self::LastWeek => {
+                let (prev_mon, _) = previous_week_bounds(today);
+                let prev2_sun = prev_mon.yesterday().unwrap_or(prev_mon);
+                Some((week_start_monday(prev2_sun), prev2_sun))
+            }
+            Self::Last4Weeks => {
+                let start4 = today
+                    .checked_sub(jiff::Span::new().days(27))
+                    .unwrap_or(today);
+                let prev_end = start4.yesterday().unwrap_or(start4);
+                let prev_start = prev_end
+                    .checked_sub(jiff::Span::new().days(27))
+                    .unwrap_or(prev_end);
+                Some((prev_start, prev_end))
+            }
+            Self::AllTime => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListeningSummary {
+    pub plays: usize,
+    pub total_ms: u64,
+    pub prev_total_ms: Option<u64>,
+    pub unique_tracks: usize,
+    pub unique_artists: usize,
+    pub streak_days: usize,
+    pub peak_hour: Option<u8>,
+    /// Plays bucketed into Morning (06-11), Afternoon (12-17), Evening (18-23), Night (00-05).
+    pub time_of_day_plays: [usize; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DayBucket {
+    pub date: jiff::civil::Date,
+    /// `0` = Monday .. `6` = Sunday.
+    pub weekday_idx: u8,
+    pub plays: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankedTrack {
+    pub track: Track,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankedArtist {
+    pub name: String,
+    pub id: Option<String>,
+    pub uri: Option<String>,
+    pub image_url: Option<String>,
+    pub count: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RankedAlbum {
+    pub album: Album,
+    pub artist_name: String,
+    pub count: usize,
+    pub duration_ms: u64,
+}
+
+fn play_local_datetime(
+    play: &PlayHistory,
+    tz: &jiff::tz::TimeZone,
+) -> Option<(jiff::civil::Date, Option<u8>)> {
     let at = play.played_at.as_deref()?;
     if let Ok(ts) = at.parse::<jiff::Timestamp>() {
-        Some(ts.to_zoned(tz.clone()).date())
+        let zoned = ts.to_zoned(tz.clone());
+        Some((zoned.date(), Some(zoned.hour() as u8)))
     } else {
-        at.get(..10)?.parse::<jiff::civil::Date>().ok()
+        let date = at.get(..10)?.parse::<jiff::civil::Date>().ok()?;
+        Some((date, None))
+    }
+}
+
+fn play_local_date(play: &PlayHistory, tz: &jiff::tz::TimeZone) -> Option<jiff::civil::Date> {
+    play_local_datetime(play, tz).map(|(date, _)| date)
+}
+
+/// Earliest calendar date represented in the listener's local history.
+pub fn earliest_play_date_in(plays: &[PlayHistory]) -> Option<jiff::civil::Date> {
+    let tz = jiff::tz::TimeZone::system();
+    plays
+        .iter()
+        .filter_map(|play| play_local_date(play, &tz))
+        .min()
+}
+
+fn date_in_opt_range(
+    day: jiff::civil::Date,
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+) -> bool {
+    match range {
+        Some((start, end)) => (start..=end).contains(&day),
+        None => true,
     }
 }
 
@@ -254,6 +447,449 @@ pub fn top_tracks_in(
     });
     ranked.truncate(limit);
     ranked.into_iter().map(|entry| entry.track.clone()).collect()
+}
+
+/// Counts local/merged plays per track URI whose local play date falls in `start..=end`.
+pub fn top_track_counts_in(
+    plays: &[PlayHistory],
+    start: jiff::civil::Date,
+    end: jiff::civil::Date,
+) -> HashMap<String, usize> {
+    let tz = jiff::tz::TimeZone::system();
+    let mut counts = HashMap::new();
+    for play in plays {
+        let uri = play.track.uri.as_str();
+        if uri.is_empty() {
+            continue;
+        }
+        if play_local_date(play, &tz).is_some_and(|day| (start..=end).contains(&day)) {
+            *counts.entry(uri.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+pub fn listening_streak_days_in(plays: &[PlayHistory], today: jiff::civil::Date) -> usize {
+    listening_streak_days_with_tz(plays, today, &jiff::tz::TimeZone::system())
+}
+
+fn listening_streak_days_with_tz(
+    plays: &[PlayHistory],
+    today: jiff::civil::Date,
+    tz: &jiff::tz::TimeZone,
+) -> usize {
+    use std::collections::HashSet;
+    let days: HashSet<jiff::civil::Date> = plays
+        .iter()
+        .filter_map(|play| play_local_date(play, tz))
+        .collect();
+    if days.is_empty() {
+        return 0;
+    }
+    let mut cursor = if days.contains(&today) {
+        today
+    } else if let Some(yesterday) = today.yesterday().ok().filter(|d| days.contains(d)) {
+        yesterday
+    } else {
+        return 0;
+    };
+    let mut streak = 0usize;
+    while days.contains(&cursor) {
+        streak += 1;
+        let Ok(prev) = cursor.yesterday() else {
+            break;
+        };
+        cursor = prev;
+    }
+    streak
+}
+
+pub fn listening_summary_in(
+    plays: &[PlayHistory],
+    period: StatsPeriod,
+    today: jiff::civil::Date,
+) -> ListeningSummary {
+    listening_summary_with_tz(plays, period, today, &jiff::tz::TimeZone::system())
+}
+
+fn listening_summary_with_tz(
+    plays: &[PlayHistory],
+    period: StatsPeriod,
+    today: jiff::civil::Date,
+    tz: &jiff::tz::TimeZone,
+) -> ListeningSummary {
+    use std::collections::HashSet;
+    let range = period.date_range(today);
+    let prev_range = period.previous_range(today);
+    let mut count = 0usize;
+    let mut total_ms = 0u64;
+    let mut prev_ms = 0u64;
+    let mut unique_tracks: HashSet<&str> = HashSet::new();
+    let mut unique_artists: HashSet<String> = HashSet::new();
+    let mut hour_counts = [0usize; 24];
+    let mut time_of_day_plays = [0usize; 4];
+
+    for play in plays {
+        let Some((day, hour)) = play_local_datetime(play, tz) else {
+            if range.is_none() {
+                count += 1;
+                total_ms += u64::from(play.track.duration_ms);
+                if !play.track.uri.is_empty() {
+                    unique_tracks.insert(play.track.uri.as_str());
+                }
+                for artist in &play.track.artists {
+                    if !artist.name.is_empty() {
+                        unique_artists.insert(
+                            artist
+                                .id
+                                .as_deref()
+                                .unwrap_or(&artist.name)
+                                .to_ascii_lowercase(),
+                        );
+                    }
+                }
+            }
+            continue;
+        };
+        if date_in_opt_range(day, range) {
+            count += 1;
+            total_ms += u64::from(play.track.duration_ms);
+            if !play.track.uri.is_empty() {
+                unique_tracks.insert(play.track.uri.as_str());
+            }
+            for artist in &play.track.artists {
+                if !artist.name.is_empty() {
+                    unique_artists.insert(
+                        artist
+                            .id
+                            .as_deref()
+                            .unwrap_or(&artist.name)
+                            .to_ascii_lowercase(),
+                    );
+                }
+            }
+            if let Some(h) = hour.filter(|&h| h < 24) {
+                hour_counts[usize::from(h)] += 1;
+                let bucket = match h {
+                    6..=11 => 0,
+                    12..=17 => 1,
+                    18..=23 => 2,
+                    _ => 3,
+                };
+                time_of_day_plays[bucket] += 1;
+            }
+        }
+        if let Some(prev) = prev_range
+            && date_in_opt_range(day, Some(prev))
+        {
+            prev_ms += u64::from(play.track.duration_ms);
+        }
+    }
+
+    let peak_hour = hour_counts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c > 0)
+        .max_by(|(ha, ca), (hb, cb)| ca.cmp(cb).then_with(|| hb.cmp(ha)))
+        .map(|(h, _)| h as u8);
+
+    ListeningSummary {
+        plays: count,
+        total_ms,
+        prev_total_ms: prev_range.map(|_| prev_ms),
+        unique_tracks: unique_tracks.len(),
+        unique_artists: unique_artists.len(),
+        streak_days: listening_streak_days_with_tz(plays, today, tz),
+        peak_hour,
+        time_of_day_plays,
+    }
+}
+
+pub fn daily_breakdown_week_in(plays: &[PlayHistory], week_monday: jiff::civil::Date) -> [DayBucket; 7] {
+    daily_breakdown_week_with_tz(plays, week_monday, &jiff::tz::TimeZone::system())
+}
+
+fn daily_breakdown_week_with_tz(
+    plays: &[PlayHistory],
+    week_monday: jiff::civil::Date,
+    tz: &jiff::tz::TimeZone,
+) -> [DayBucket; 7] {
+    let monday = week_start_monday(week_monday);
+    let mut buckets: [DayBucket; 7] = std::array::from_fn(|i| DayBucket {
+        date: monday
+            .checked_add(jiff::Span::new().days(i as i64))
+            .unwrap_or(monday),
+        weekday_idx: i as u8,
+        plays: 0,
+        duration_ms: 0,
+    });
+    let sunday = buckets[6].date;
+    for play in plays {
+        if let Some(day) = play_local_date(play, tz)
+            && (monday..=sunday).contains(&day)
+        {
+            let idx = day.weekday().to_monday_zero_offset() as usize;
+            if let Some(bucket) = buckets.get_mut(idx) {
+                bucket.plays += 1;
+                bucket.duration_ms += u64::from(play.track.duration_ms);
+            }
+        }
+    }
+    buckets
+}
+
+pub fn top_tracks_with_counts_in(
+    plays: &[PlayHistory],
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    limit: usize,
+) -> Vec<RankedTrack> {
+    top_tracks_with_counts_with_tz(plays, range, limit, &jiff::tz::TimeZone::system())
+}
+
+fn top_tracks_with_counts_with_tz(
+    plays: &[PlayHistory],
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    limit: usize,
+    tz: &jiff::tz::TimeZone,
+) -> Vec<RankedTrack> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    struct Entry<'a> {
+        track: &'a Track,
+        count: usize,
+        first_index: usize,
+    }
+    let mut by_uri: HashMap<&str, Entry<'_>> = HashMap::new();
+    for (index, play) in plays.iter().enumerate() {
+        let uri = play.track.uri.as_str();
+        if uri.is_empty() {
+            continue;
+        }
+        match play_local_date(play, tz) {
+            Some(day) if date_in_opt_range(day, range) => {}
+            None if range.is_none() => {}
+            _ => continue,
+        }
+        match by_uri.get_mut(uri) {
+            Some(entry) => {
+                entry.count += 1;
+                if track_richness(&play.track) > track_richness(entry.track) {
+                    entry.track = &play.track;
+                }
+            }
+            None => {
+                by_uri.insert(
+                    uri,
+                    Entry {
+                        track: &play.track,
+                        count: 1,
+                        first_index: index,
+                    },
+                );
+            }
+        }
+    }
+    let mut ranked: Vec<Entry<'_>> = by_uri.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.first_index.cmp(&b.first_index))
+    });
+    ranked.truncate(limit);
+    ranked
+        .into_iter()
+        .map(|entry| RankedTrack {
+            track: entry.track.clone(),
+            count: entry.count,
+        })
+        .collect()
+}
+
+pub fn top_artists_in(
+    plays: &[PlayHistory],
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    limit: usize,
+) -> Vec<RankedArtist> {
+    top_artists_with_tz(plays, range, limit, &jiff::tz::TimeZone::system())
+}
+
+fn top_artists_with_tz(
+    plays: &[PlayHistory],
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    limit: usize,
+    tz: &jiff::tz::TimeZone,
+) -> Vec<RankedArtist> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    struct Entry {
+        name: String,
+        id: Option<String>,
+        uri: Option<String>,
+        image_url: Option<String>,
+        count: usize,
+        duration_ms: u64,
+        first_index: usize,
+    }
+    let mut by_key: HashMap<String, Entry> = HashMap::new();
+    for (index, play) in plays.iter().enumerate() {
+        match play_local_date(play, tz) {
+            Some(day) if date_in_opt_range(day, range) => {}
+            None if range.is_none() => {}
+            _ => continue,
+        }
+        let Some(artist) = play.track.artists.first() else {
+            continue;
+        };
+        if artist.name.is_empty() {
+            continue;
+        }
+        let key = artist
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| artist.name.to_ascii_lowercase());
+        let cover = play
+            .track
+            .album
+            .as_ref()
+            .and_then(|album| album.images.first())
+            .map(|img| img.url.clone());
+        match by_key.get_mut(&key) {
+            Some(entry) => {
+                entry.count += 1;
+                entry.duration_ms += u64::from(play.track.duration_ms);
+                if entry.id.is_none() {
+                    entry.id = artist.id.clone();
+                }
+                if entry.uri.is_none() {
+                    entry.uri = artist.uri.clone();
+                }
+                if entry.image_url.is_none() {
+                    entry.image_url = cover;
+                }
+            }
+            None => {
+                by_key.insert(
+                    key,
+                    Entry {
+                        name: artist.name.clone(),
+                        id: artist.id.clone(),
+                        uri: artist.uri.clone(),
+                        image_url: cover,
+                        count: 1,
+                        duration_ms: u64::from(play.track.duration_ms),
+                        first_index: index,
+                    },
+                );
+            }
+        }
+    }
+    let mut ranked: Vec<Entry> = by_key.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+            .then_with(|| a.first_index.cmp(&b.first_index))
+    });
+    ranked.truncate(limit);
+    ranked
+        .into_iter()
+        .map(|entry| RankedArtist {
+            name: entry.name,
+            id: entry.id,
+            uri: entry.uri,
+            image_url: entry.image_url,
+            count: entry.count,
+            duration_ms: entry.duration_ms,
+        })
+        .collect()
+}
+
+pub fn top_albums_in(
+    plays: &[PlayHistory],
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    limit: usize,
+) -> Vec<RankedAlbum> {
+    top_albums_with_tz(plays, range, limit, &jiff::tz::TimeZone::system())
+}
+
+fn top_albums_with_tz(
+    plays: &[PlayHistory],
+    range: Option<(jiff::civil::Date, jiff::civil::Date)>,
+    limit: usize,
+    tz: &jiff::tz::TimeZone,
+) -> Vec<RankedAlbum> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    struct Entry<'a> {
+        album: &'a Album,
+        artist_name: String,
+        count: usize,
+        duration_ms: u64,
+        first_index: usize,
+    }
+    let mut by_key: HashMap<String, Entry<'_>> = HashMap::new();
+    for (index, play) in plays.iter().enumerate() {
+        match play_local_date(play, tz) {
+            Some(day) if date_in_opt_range(day, range) => {}
+            None if range.is_none() => {}
+            _ => continue,
+        }
+        let Some(album) = play.track.album.as_ref() else {
+            continue;
+        };
+        if album.name.is_empty() {
+            continue;
+        }
+        let key = if !album.id.is_empty() {
+            album.id.clone()
+        } else {
+            album.name.to_ascii_lowercase()
+        };
+        let artist_name = play.track.artist_names();
+        match by_key.get_mut(&key) {
+            Some(entry) => {
+                entry.count += 1;
+                entry.duration_ms += u64::from(play.track.duration_ms);
+                if entry.album.images.is_empty() && !album.images.is_empty() {
+                    entry.album = album;
+                }
+            }
+            None => {
+                by_key.insert(
+                    key,
+                    Entry {
+                        album,
+                        artist_name,
+                        count: 1,
+                        duration_ms: u64::from(play.track.duration_ms),
+                        first_index: index,
+                    },
+                );
+            }
+        }
+    }
+    let mut ranked: Vec<Entry<'_>> = by_key.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+            .then_with(|| a.first_index.cmp(&b.first_index))
+    });
+    ranked.truncate(limit);
+    ranked
+        .into_iter()
+        .map(|entry| RankedAlbum {
+            album: entry.album.clone(),
+            artist_name: entry.artist_name,
+            count: entry.count,
+            duration_ms: entry.duration_ms,
+        })
+        .collect()
 }
 
 /// Converts the playing track into a history record.
@@ -358,6 +994,23 @@ mod tests {
             played_at: Some(at.to_string()),
             context: None,
         }
+    }
+
+    #[test]
+    fn earliest_play_date_skips_undated_plays_and_ignores_order() {
+        let mut undated = play("first", "");
+        undated.played_at = None;
+        let plays = [
+            play("new", "2026-02-02"),
+            undated,
+            play("old", "2025-12-31"),
+            play("invalid", "?"),
+        ];
+        assert_eq!(
+            earliest_play_date_in(&plays),
+            Some(jiff::civil::date(2025, 12, 31))
+        );
+        assert_eq!(earliest_play_date_in(&[]), None);
     }
 
     fn song(uri: &str, at: &str, seconds: u32) -> PlayHistory {
@@ -691,5 +1344,86 @@ mod tests {
             uris,
             vec!["spotify:track:b", "spotify:track:c", "spotify:track:a"]
         );
+    }
+
+    #[test]
+    fn stats_analytics_cover_week_bounds_streaks_hours_and_rankings() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let wed = jiff::civil::date(2026, 11, 18); // Wednesday
+        assert_eq!(
+            week_bounds_monday(wed),
+            (jiff::civil::date(2026, 11, 16), jiff::civil::date(2026, 11, 22))
+        );
+        assert_eq!(
+            previous_week_bounds(wed),
+            (jiff::civil::date(2026, 11, 9), jiff::civil::date(2026, 11, 15))
+        );
+        assert_eq!(
+            StatsPeriod::ThisWeek.date_range(wed),
+            Some((jiff::civil::date(2026, 11, 16), wed))
+        );
+        assert_eq!(
+            StatsPeriod::ThisWeek.previous_range(wed),
+            Some((jiff::civil::date(2026, 11, 9), jiff::civil::date(2026, 11, 11)))
+        );
+
+        let make = |id: &str, artist: &str, album: &str, at: &str, secs: u32| PlayHistory {
+            track: Track {
+                id: Some(id.into()),
+                uri: format!("spotify:track:{id}"),
+                name: id.into(),
+                duration_ms: secs * 1000,
+                artists: vec![crate::api::models::ArtistRef {
+                    id: Some(format!("a-{artist}")),
+                    name: artist.into(),
+                    uri: Some(format!("spotify:artist:a-{artist}")),
+                }],
+                album: Some(Album {
+                    id: format!("alb-{album}"),
+                    uri: format!("spotify:album:alb-{album}"),
+                    name: album.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            played_at: Some(at.into()),
+            context: None,
+        };
+
+        let plays = vec![
+            make("t1", "Alpha", "One", "2026-11-18T20:15:00Z", 180),
+            make("t1", "Alpha", "One", "2026-11-18T20:05:00Z", 180),
+            make("t2", "Beta", "Two", "2026-11-17T09:00:00Z", 120),
+            make("t3", "Alpha", "One", "2026-11-16T14:00:00Z", 240),
+            // Previous week Monday (included in previous_range)
+            make("t4", "Gamma", "Three", "2026-11-09T21:00:00Z", 300),
+        ];
+
+        let summary = listening_summary_with_tz(&plays, StatsPeriod::ThisWeek, wed, &tz);
+        assert_eq!(summary.plays, 4);
+        assert_eq!(summary.total_ms, 720_000);
+        assert_eq!(summary.prev_total_ms, Some(300_000));
+        assert_eq!(summary.unique_tracks, 3);
+        assert_eq!(summary.unique_artists, 2);
+        assert_eq!(summary.streak_days, 3);
+        assert_eq!(summary.peak_hour, Some(20));
+        assert_eq!(summary.time_of_day_plays, [1, 1, 2, 0]);
+
+        let week = daily_breakdown_week_with_tz(&plays, wed, &tz);
+        assert_eq!(week[0].plays, 1);
+        assert_eq!(week[1].plays, 1);
+        assert_eq!(week[2].plays, 2);
+        assert_eq!(week[3].plays, 0);
+
+        let range = StatsPeriod::ThisWeek.date_range(wed);
+        let artists = top_artists_with_tz(&plays, range, 5, &tz);
+        assert_eq!(artists[0].name, "Alpha");
+        assert_eq!(artists[0].count, 3);
+        let albums = top_albums_with_tz(&plays, range, 5, &tz);
+        assert_eq!(albums[0].album.name, "One");
+        assert_eq!(albums[0].count, 3);
+        let ranked = top_tracks_with_counts_with_tz(&plays, range, 5, &tz);
+        assert_eq!(ranked[0].track.uri, "spotify:track:t1");
+        assert_eq!(ranked[0].count, 2);
     }
 }

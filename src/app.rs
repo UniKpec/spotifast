@@ -331,6 +331,14 @@ impl Default for AppOptions {
     }
 }
 
+struct SoloistResumeSnapshot {
+    uri: Option<String>,
+    context_uri: Option<String>,
+    position_ms: u32,
+    was_playing: bool,
+    captured_at: Instant,
+}
+
 /// Listening time for the current track.
 ///
 /// `listened` stores completed intervals. `playing_since` starts the current
@@ -339,6 +347,7 @@ struct Listening {
     uri: String,
     sequence: Option<u64>,
     last_position_ms: u32,
+    last_observed_at: Instant,
     listened: std::time::Duration,
     playing_since: Option<Instant>,
     recorded: bool,
@@ -526,9 +535,13 @@ pub struct App {
     /// When Spotifast next starts a stopped player by itself.
     pub(crate) soloist_retry_at: Option<Instant>,
     soloist_retries: usize,
+    soloist_bind_retry_at: Option<Instant>,
+    soloist_bind_retries: usize,
     soloist_bound_at: Option<Instant>,
-    /// Music was playing on Soloist when it stopped.
-    soloist_resume: bool,
+    /// Captured before teardown and consumed by the first verified playback poll.
+    soloist_resume: Option<SoloistResumeSnapshot>,
+    pub(crate) soloist_output_switch_at: Option<Instant>,
+    last_soloist_choice_at: Option<Instant>,
     /// Setup was chosen in this run, not resumed from `session.json`.
     soloist_setup_chosen: bool,
     /// Setup is open for someone whose Soloist was already set up, who can
@@ -570,6 +583,7 @@ pub struct App {
     /// it plays if music played then or plays now.
     activating_play: bool,
     pub devices_loading: bool,
+    devices_refresh_background: bool,
     /// This computer's audio outputs, listed when the device picker asks.
     pub output_devices: Loadable<Vec<fastframe_audio::DeviceInfo>>,
     devices_fetched_at: Option<Instant>,
@@ -604,6 +618,7 @@ pub struct App {
     files: fastframe_file::Writer,
     /// Current track timing used to decide when a play counts.
     listening: Option<Listening>,
+    last_manual_seek_at: Option<Instant>,
     pub recents: crate::model::CursorList<crate::api::models::PlayHistory>,
     /// The Recent tab's rows: what was played here and what
     /// Spotify knows of the other devices, as one list. Rebuilt when
@@ -737,6 +752,9 @@ pub struct App {
     crossfade_fade_in: bool,
     crossfade_last_sent: Option<Instant>,
     crossfade_last_percent: Option<u8>,
+    crossfade_in_flight: Option<(u64, Instant)>,
+    pub stats_period: crate::history::StatsPeriod,
+    pub pulse_yesterday: bool,
     /// Context and track URIs whose pending play buttons show a spinner.
     pending_play_keys: Vec<String>,
     pending_play_at: Option<Instant>,
@@ -1105,6 +1123,13 @@ const SOLOIST_RETRIES: [Duration; 3] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
+/// Retries for background `/me/player/devices` discovery when Soloist is ready
+/// but unbound (e.g. transient network resets under GoodbyeDPI).
+const SOLOIST_BIND_RETRIES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 /// A player that ran this long starts its retries from the first again.
 const SOLOIST_STABLE: Duration = Duration::from_secs(60);
 /// How long to wait before each new try at lyrics that failed.
@@ -1118,6 +1143,9 @@ const LYRICS_RETRIES: [Duration; 4] = [
 const SOLOIST_VOLUME_PACE: Duration = Duration::from_millis(100);
 /// Minimum interval between automatic crossfade volume updates.
 const CROSSFADE_STEP_PACE: Duration = Duration::from_millis(80);
+/// Coarser pacing when crossfade talks over Soloist's local WebSocket RPC.
+const SOLOIST_CROSSFADE_STEP_PACE: Duration = Duration::from_millis(250);
+const SOLOIST_CROSSFADE_MIN_DELTA: u8 = 3;
 
 /// The tray menu's Play or Pause entry, for what is playing.
 fn play_pause_label(playing: bool) -> &'static str {
@@ -1284,12 +1312,18 @@ impl App {
             .filter(|page| !matches!(page, Page::Settings | Page::Queue))
             .unwrap_or(Page::Home);
 
-        let palette = settings.fixed_palette().unwrap_or_else(|| match settings.theme {
-            ThemeChoice::Light => Palette::light(),
-            ThemeChoice::SpotifastModern => Palette::spotifast_modern(),
-            ThemeChoice::Glass => Palette::glass_at(theme::glass::strength(settings.glass_strength)),
-            ThemeChoice::Dark | ThemeChoice::System => Palette::dark(),
-        });
+        let palette = settings
+            .fixed_palette()
+            .unwrap_or_else(|| match settings.theme {
+                ThemeChoice::Light => Palette::light(),
+                ThemeChoice::SpotifastModern => {
+                    Palette::spotifast_modern_at(theme::glass::strength(settings.glass_strength))
+                }
+                ThemeChoice::Glass => {
+                    Palette::glass_at(theme::glass::strength(settings.glass_strength))
+                }
+                ThemeChoice::Dark | ThemeChoice::System => Palette::dark(),
+            });
         let mut app = Self {
             custom_themes: theme::Catalog::default(),
             storage_usage: crate::storage::Usage::default(),
@@ -1365,8 +1399,12 @@ impl App {
             soloist_settled: false,
             soloist_retry_at: None,
             soloist_retries: 0,
+            soloist_bind_retry_at: None,
+            soloist_bind_retries: 0,
             soloist_bound_at: None,
-            soloist_resume: false,
+            soloist_resume: None,
+            soloist_output_switch_at: None,
+            last_soloist_choice_at: None,
             soloist_setup_chosen: false,
             soloist_setup_optional: false,
             local: LocalState::default(),
@@ -1387,6 +1425,7 @@ impl App {
             activating_receiver: None,
             activating_play: false,
             devices_loading: false,
+            devices_refresh_background: false,
             output_devices: Loadable::NotLoaded,
             devices_fetched_at: None,
             selected_device: None,
@@ -1423,6 +1462,7 @@ impl App {
             plays,
             files: fastframe_file::Writer::new(),
             listening: None,
+            last_manual_seek_at: None,
             recents: crate::model::CursorList::default(),
             recents_view: std::sync::Arc::from([]),
             recents_generation: 0,
@@ -1506,6 +1546,9 @@ impl App {
             crossfade_fade_in: false,
             crossfade_last_sent: None,
             crossfade_last_percent: None,
+            crossfade_in_flight: None,
+            stats_period: crate::history::StatsPeriod::default(),
+            pulse_yesterday: false,
             pending_play_keys: Vec::new(),
             pending_play_at: None,
             queued_play: None,
@@ -1910,8 +1953,13 @@ impl App {
             && match self.soloist_status {
                 Status::NeedsKey => false,
                 Status::Failed(_) => self.soloist_retry_at.is_some(),
-                Status::Pairing { .. } | Status::Ready { .. } => {
+                Status::Pairing { .. } => {
                     self.soloist_status_at.elapsed() < SOLOIST_PAIRING_GRACE
+                }
+                Status::Ready { .. } => {
+                    self.soloist_status_at.elapsed() < SOLOIST_PAIRING_GRACE
+                        || self.soloist_bind_retry_at.is_some()
+                        || self.devices_loading
                 }
                 _ => true,
             }
@@ -2607,6 +2655,16 @@ impl App {
                 }
             }
         };
+        let (playing, position) = self
+            .soloist_resume
+            .as_ref()
+            .filter(|snapshot| {
+                self.soloist_output_switch_at.is_some()
+                    && snapshot.uri.as_deref() == Some(item.uri())
+            })
+            .map_or((playing, position), |snapshot| {
+                (snapshot.was_playing, snapshot.position_ms)
+            });
         let own_soloist = self.soloist_device_id.is_some()
             && self.soloist_device_id.as_deref() == device.and_then(|d| d.id.as_deref());
         let volume = if own_soloist && let Some(base) = self.crossfade_base_volume {
@@ -3490,7 +3548,9 @@ impl App {
             .and_then(|device| device.id.as_deref())
             == Some(id.as_str())
         {
-            self.remote = None;
+            if self.soloist_output_switch_at.is_none() || self.soloist_resume.is_none() {
+                self.remote = None;
+            }
             self.remote_poll_seq += 1;
             self.remote_poll_pending = false;
         }
@@ -3499,6 +3559,22 @@ impl App {
     fn on_soloist(&mut self, update: crate::soloist::Update) {
         use crate::soloist::{Status, Update};
         match update {
+            #[cfg(any(windows, test))]
+            Update::OutputSwitching { uri, position_ms, was_playing, captured_at } => {
+                self.soloist_output_switch_at = Some(captured_at);
+                if self.targets_own_soloist() && self.last_soloist_choice_at.is_none_or(|at| at < captured_at) {
+                    let shown = self.now_playing_live();
+                    let matches = shown.as_ref().filter(|now| uri.as_ref().is_none_or(|uri| uri == &now.uri));
+                    self.soloist_resume = Some(SoloistResumeSnapshot {
+                        context_uri: matches.and_then(|_| self.playing_context_uri()),
+                        position_ms: position_ms.or_else(|| matches.map(|now| now.position_ms)).unwrap_or_default(),
+                        uri: uri.or_else(|| matches.map(|now| now.uri.clone())),
+                        was_playing,
+                        captured_at,
+                    });
+                }
+                self.on_soloist(Update::Status(Status::Starting));
+            }
             Update::Status(status) => {
                 let ready = matches!(status, Status::Ready { .. });
                 if matches!(status, Status::Ready { .. } | Status::Pairing { .. }) { self.soloist_key.clear(); }
@@ -3508,10 +3584,22 @@ impl App {
                 if !ready {
                     // Remembered before the target goes: the player may stop
                     // mid-song, and its song should carry on when it is back.
-                    self.soloist_resume |= self.soloist_device_id.is_some()
+                    if self.soloist_resume.is_none() && self.soloist_output_switch_at.is_none()
                         && self.targets_own_soloist()
-                        && self.now_playing().is_some_and(|now| now.playing);
+                        && let Some(now) = self.now_playing_live().filter(|now| now.playing)
+                    {
+                        self.soloist_resume = Some(SoloistResumeSnapshot {
+                            uri: Some(now.uri),
+                            context_uri: self.playing_context_uri(),
+                            position_ms: now.position_ms,
+                            was_playing: true,
+                            captured_at: Instant::now(),
+                        });
+                    }
                     self.soloist_audio = false;
+                    self.soloist_bind_retry_at = None;
+                    self.soloist_bind_retries = 0;
+                    self.devices_refresh_background = false;
                     self.clear_soloist_target();
                     self.backend.send(Command::SoloistDevice(None));
                 }
@@ -3524,6 +3612,9 @@ impl App {
                 }
                 self.soloist_status = status;
                 if ready {
+                    self.soloist_bind_retries = 0;
+                    self.soloist_bind_retry_at = None;
+                    self.devices_refresh_background = !self.show_devices;
                     self.devices_fetched_at = None;
                     self.refresh_devices();
                 }
@@ -3570,9 +3661,33 @@ impl App {
     /// only start at some surprising later moment.
     fn soloist_give_up(&mut self) {
         self.soloist_retry_at = None;
+        self.soloist_bind_retry_at = None;
+        self.soloist_bind_retries = 0;
+        self.devices_refresh_background = false;
         if self.queued_play.take().is_some() {
             self.clear_play_pending();
         }
+    }
+
+    fn retry_soloist_bind_when_due(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.soloist_bind_retry_at else {
+            return;
+        };
+        if !matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
+            || self.soloist_device_id.is_some()
+        {
+            self.soloist_bind_retry_at = None;
+            return;
+        }
+        let now = Instant::now();
+        if now < at {
+            ctx.request_repaint_after(at - now);
+            return;
+        }
+        self.soloist_bind_retry_at = None;
+        self.devices_refresh_background = !self.show_devices;
+        self.devices_fetched_at = None;
+        self.refresh_devices();
     }
 
     fn retry_soloist_when_due(&mut self, ctx: &egui::Context) {
@@ -3617,6 +3732,8 @@ impl App {
         if newly_bound && let Some(id) = self.soloist_device_id.clone() {
             self.soloist_settled = true;
             self.soloist_retry_at = None;
+            self.soloist_bind_retry_at = None;
+            self.soloist_bind_retries = 0;
             self.soloist_bound_at = Some(Instant::now());
             // A setup resumed from an earlier run has nothing left to show.
             if self.soloist_onboarding == crate::settings::SoloistOnboarding::Setup
@@ -3630,18 +3747,29 @@ impl App {
                     && remote.state.device.as_ref().and_then(|d| d.id.as_deref())
                         != Some(id.as_str())
             });
-            let resume = std::mem::take(&mut self.soloist_resume) && !elsewhere;
+            if (elsewhere && self.soloist_output_switch_at.is_none()) || self.queued_play.is_some()
+            {
+                self.soloist_resume = None;
+            }
+            if self.soloist_resume.is_none() {
+                self.soloist_output_switch_at = None;
+            }
             if self.queued_play.is_some() {
                 // A song chosen while the player was away outranks what it
                 // was playing before.
                 self.soloist_select = false;
                 self.selected_device = Some(id);
                 self.replay_queued_play();
+            } else if self.soloist_resume.is_some() {
+                // Confirm what survived on the newly bound player. Supersede
+                // any poll that was already in flight before this binding.
+                self.soloist_select = false;
+                self.selected_device = Some(id);
+                self.poll_remote(true);
+                return;
             } else if std::mem::take(&mut self.soloist_select) {
-                let play = resume || self.now_playing().is_some_and(|now| now.playing);
+                let play = self.now_playing().is_some_and(|now| now.playing);
                 self.transfer_remote(id, play);
-            } else if resume {
-                self.transfer_remote(id, true);
             } else if !self.local.is_active()
                 && self.selected_device.is_none()
                 && self
@@ -3651,6 +3779,68 @@ impl App {
                 self.selected_device = Some(id);
             }
             self.poll_remote_soon();
+        }
+    }
+
+    fn restore_soloist(&mut self, state: Option<&PlaybackState>) {
+        self.soloist_output_switch_at = None;
+        let Some(snapshot) = self.soloist_resume.take() else {
+            return;
+        };
+        let Some(id) = self.soloist_device_id.clone() else {
+            return;
+        };
+        if self.selected_device.as_ref() != Some(&id)
+            || self.local.is_active()
+            || self
+                .last_soloist_choice_at
+                .is_some_and(|at| at >= snapshot.captured_at)
+        {
+            return;
+        }
+        let own =
+            state.filter(|state| state.device.as_ref().and_then(|d| d.id.as_ref()) == Some(&id));
+        if own.is_none() && state.is_some_and(|s| s.is_playing) {
+            return;
+        }
+        let Some(uri) = snapshot.uri else { return };
+        let retained = own.filter(|s| s.item.as_ref().is_some_and(|item| item.uri() == uri));
+        if let Some(state) = retained {
+            let seek =
+                snapshot.position_ms > 2_000 && state.progress_ms.unwrap_or_default() <= 2_000;
+            let playing_changed = snapshot.was_playing != state.is_playing;
+            if seek {
+                self.last_manual_seek_at = Some(Instant::now());
+                self.pending_remote_position = Some((snapshot.position_ms, Instant::now()));
+            }
+            if seek || playing_changed {
+                let action = if !playing_changed {
+                    RemoteAction::Seek
+                } else if snapshot.was_playing {
+                    RemoteAction::Play
+                } else {
+                    RemoteAction::Pause
+                };
+                self.backend.api(ApiRequest::Remote {
+                    action,
+                    device_id: Some(id),
+                    play: None,
+                    position_ms: if seek { snapshot.position_ms } else { 0 },
+                    percent: 0,
+                    flag: false,
+                    repeat: String::new(),
+                });
+                self.optimistic_playing = Some((snapshot.was_playing, Instant::now()));
+            }
+        } else {
+            self.resume_track = Some(uri);
+            self.resume_context = snapshot.context_uri;
+            self.resume_position_ms = snapshot.position_ms;
+            self.session_dirty = true;
+            if snapshot.was_playing {
+                self.last_manual_seek_at = Some(Instant::now());
+                self.resume_last();
+            }
         }
     }
 
@@ -3683,7 +3873,12 @@ impl App {
                 self.soloist_select = false;
                 self.soloist_settled = false;
                 self.soloist_retries = 0;
-                self.soloist_resume = false;
+                self.soloist_bind_retry_at = None;
+                self.soloist_bind_retries = 0;
+                self.devices_refresh_background = false;
+                self.crossfade_in_flight = None;
+                self.soloist_resume = None;
+                self.soloist_output_switch_at = None;
                 self.soloist_give_up();
                 if matches!(self.dialog, Some(Dialog::PersonalAppIntro)) {
                     self.dialog = None;
@@ -3989,6 +4184,11 @@ impl App {
                 }
             }
             Page::Settings => {}
+            Page::ListeningStats => {
+                if !self.recents.loaded_once && !self.recents.loading {
+                    self.load_recents(false);
+                }
+            }
         }
     }
 
@@ -4028,18 +4228,8 @@ impl App {
         self.home = HomeData {
             generation: self.home.generation,
             top_songs_generation: self.home.top_songs_generation,
-            top_tracks_generations: [
-                self.home.top_tracks_generations[0] + 1,
-                self.home.top_tracks_generations[1] + 1,
-                self.home.top_tracks_generations[2] + 1,
-                self.home.top_tracks_generations[3] + 1,
-            ],
-            top_songs_generations: [
-                self.home.top_songs_generations[0] + 1,
-                self.home.top_songs_generations[1] + 1,
-                self.home.top_songs_generations[2] + 1,
-                self.home.top_songs_generations[3] + 1,
-            ],
+            top_tracks_generations: std::array::from_fn(|i| self.home.top_tracks_generations[i] + 1),
+            top_songs_generations: std::array::from_fn(|i| self.home.top_songs_generations[i] + 1),
             made_for_you_generation: self.home.made_for_you_generation,
             new_releases_generation: self.home.new_releases_generation,
             new_release_tracks_generation: self.home.new_release_tracks_generation,
@@ -4782,6 +4972,7 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         self.poll_custom_themes(ctx);
         self.retry_soloist_when_due(ctx);
+        self.retry_soloist_bind_when_due(ctx);
         self.tick_crossfade(ctx);
         if self.queued_play.is_some() && self.soloist_waiting() && !self.soloist_recovering() {
             self.soloist_give_up();
@@ -5897,7 +6088,7 @@ impl App {
         let dark = ctx.theme() == egui::Theme::Dark;
         let palette = self.custom_palette(dark).unwrap_or_else(|| {
             if self.settings.theme == ThemeChoice::SpotifastModern {
-                Palette::spotifast_modern()
+                Palette::spotifast_modern_at(theme::glass::strength(self.settings.glass_strength))
             } else if self.settings.theme == ThemeChoice::Glass {
                 Palette::glass_at(theme::glass::strength(self.settings.glass_strength))
             } else if dark {
@@ -5910,7 +6101,13 @@ impl App {
             // Dragging the glass strength changes the colours a step at a
             // time, which a reveal for every step would only blur.
             let strength_only = self.applied_dark == Some(dark)
+                && self.palette.glass
+                && palette.glass
                 && Palette {
+                    surface: palette.surface,
+                    surface_hover: palette.surface_hover,
+                    surface_active: palette.surface_active,
+                    outline: palette.outline,
                     glass_strength: palette.glass_strength,
                     ..self.palette
                 } == palette;
@@ -5931,9 +6128,11 @@ impl App {
             theme::apply(ctx, &self.palette);
             crate::motion::apply(ctx, self.motion.reduced());
             self.applied_dark = Some(dark);
-            self.accents.clear();
-            self.accent_pending.clear();
-            self.last_now_playing_art = None;
+            if !strength_only {
+                self.accents.clear();
+                self.accent_pending.clear();
+                self.last_now_playing_art = None;
+            }
         }
     }
 
@@ -6549,7 +6748,7 @@ impl App {
 
     /// Fills the Home shelves Spotify has not answered for yet.
     fn restore_home(&mut self, cached: HomeSnapshot) {
-        self.refresh_last_week_top_songs();
+        self.refresh_local_top_songs();
         let home = &mut self.home;
         if let Some(recent) = cached.recently_played
             && home.recently_played.get().is_none()
@@ -6734,6 +6933,17 @@ impl App {
                 }
             }
             Page::Search => {}
+            Page::ListeningStats => {
+                if self.recents_view.is_empty() && !self.plays.plays().is_empty() {
+                    self.rebuild_recents();
+                }
+                if self.network_reachable
+                    && !self.recents.loaded_once
+                    && !self.recents.loading
+                {
+                    self.load_recents(false);
+                }
+            }
             Page::LikedSongs => self.ensure_liked_songs(),
             Page::Albums => {
                 if self.network_reachable && !self.library.albums.loaded_once {
@@ -6946,6 +7156,12 @@ impl App {
             self.plays.stats_for_date(date),
             crate::history::stats_for_date_in(&self.recents_view, date),
         )
+    }
+
+    /// Plays and total track duration listened on the day before local `date`.
+    pub(crate) fn yesterday_play_stats(&self, date: jiff::civil::Date) -> (usize, u64) {
+        let yesterday = date.yesterday().unwrap_or(date);
+        self.today_play_stats(yesterday)
     }
 
     /// Plays and total track duration listened since Monday 00:00 of `date`'s local week.
@@ -7162,7 +7378,7 @@ impl App {
         self.home.awaiting = 3;
         self.home.made_for_you_loading = false;
         self.home.refresh_failed = false;
-        self.refresh_last_week_top_songs();
+        self.refresh_local_top_songs();
         let generation = self.home.generation;
         if self.home.recently_played.get().is_none() {
             self.home.recently_played = Loadable::Loading;
@@ -7180,9 +7396,10 @@ impl App {
             limit: HOME_RECENTS,
         });
         self.backend.api(ApiRequest::TopArtists { generation });
-        // `LastWeek` is derived from local + recent plays; still ask Spotify
-        // for `ShortTerm` so `Recommendations` seeds and `ShortTerm` stay warm.
-        let fetch_period = if self.home.top_period == TopPeriod::LastWeek {
+        // Local periods (`Today`, `Yesterday`, `LastWeek`) are derived from local
+        // + recent plays; still ask Spotify for `ShortTerm` so `Recommendations`
+        // seeds and `ShortTerm` stay warm.
+        let fetch_period = if self.home.top_period.is_local() {
             TopPeriod::ShortTerm
         } else {
             self.home.top_period
@@ -7356,40 +7573,85 @@ impl App {
         });
     }
 
-    fn last_week_top_tracks(&self, today: jiff::civil::Date) -> Vec<Track> {
-        let start = today.checked_sub(jiff::Span::new().days(6)).unwrap_or(today);
-        if self.recents_view.is_empty() && !self.plays.plays().is_empty() {
-            let merged = crate::history::merged(self.plays.plays(), &[]);
-            crate::history::top_tracks_in(&merged, start, today, 100)
-        } else {
-            crate::history::top_tracks_in(&self.recents_view, start, today, 100)
+    pub(crate) fn local_period_bounds(
+        period: TopPeriod,
+        today: jiff::civil::Date,
+    ) -> (jiff::civil::Date, jiff::civil::Date) {
+        match period {
+            TopPeriod::Today => (today, today),
+            TopPeriod::Yesterday => {
+                let yesterday = today.yesterday().unwrap_or(today);
+                (yesterday, yesterday)
+            }
+            _ => (crate::history::week_start_monday(today), today),
         }
     }
 
-    fn refresh_last_week_top_songs(&mut self) {
-        let tracks = self.last_week_top_tracks(jiff::Zoned::now().date());
-        let preview: Vec<Track> = tracks.iter().take(20).cloned().collect();
-        let idx = TopPeriod::LastWeek.index();
-        self.home.top_tracks_by_period[idx] = Loadable::Loaded(preview.clone());
-        self.home.top_songs_by_period[idx] = Loadable::Loaded(tracks.clone());
-        self.home.top_songs_by_period_loading[idx] = false;
-        self.home.top_songs_by_period_complete[idx] = true;
-        if self.home.top_period == TopPeriod::LastWeek {
-            self.home.top_tracks = Loadable::Loaded(preview);
-            self.home.top_songs = Loadable::Loaded(tracks);
-            self.home.top_songs_loading = false;
-            self.home.top_songs_complete = true;
-            if matches!(self.page(), Page::TopSongs) {
-                self.home.top_songs_generation += 1;
-                self.table_rows.remove(&Page::TopSongs);
+    pub(crate) fn local_top_tracks(
+        &self,
+        period: TopPeriod,
+        today: jiff::civil::Date,
+    ) -> Vec<Track> {
+        let (start, end) = Self::local_period_bounds(period, today);
+        if self.recents_view.is_empty() && !self.plays.plays().is_empty() {
+            let merged = crate::history::merged(self.plays.plays(), &[]);
+            crate::history::top_tracks_in(&merged, start, end, 100)
+        } else {
+            crate::history::top_tracks_in(&self.recents_view, start, end, 100)
+        }
+    }
+
+    /// Play count shown on top song rows: period-specific for local periods
+    /// (`Today`, `Yesterday`, `LastWeek`), otherwise all-time local+merged count.
+    pub(crate) fn top_track_play_count(&self, uri: &str) -> usize {
+        if uri.is_empty() {
+            return 0;
+        }
+        if self.home.top_period.is_local() {
+            let today = jiff::Zoned::now().date();
+            let (start, end) = Self::local_period_bounds(self.home.top_period, today);
+            if self.recents_view.is_empty() && !self.plays.plays().is_empty() {
+                let merged = crate::history::merged(self.plays.plays(), &[]);
+                return crate::history::top_track_counts_in(&merged, start, end)
+                    .get(uri)
+                    .copied()
+                    .unwrap_or(0);
+            }
+            return crate::history::top_track_counts_in(&self.recents_view, start, end)
+                .get(uri)
+                .copied()
+                .unwrap_or(0);
+        }
+        self.track_play_count(uri)
+    }
+
+    fn refresh_local_top_songs(&mut self) {
+        let today = jiff::Zoned::now().date();
+        for period in [TopPeriod::Today, TopPeriod::Yesterday, TopPeriod::LastWeek] {
+            let tracks = self.local_top_tracks(period, today);
+            let preview: Vec<Track> = tracks.iter().take(20).cloned().collect();
+            let idx = period.index();
+            self.home.top_tracks_by_period[idx] = Loadable::Loaded(preview.clone());
+            self.home.top_songs_by_period[idx] = Loadable::Loaded(tracks.clone());
+            self.home.top_songs_by_period_loading[idx] = false;
+            self.home.top_songs_by_period_complete[idx] = true;
+            if self.home.top_period == period {
+                self.home.top_tracks = Loadable::Loaded(preview);
+                self.home.top_songs = Loadable::Loaded(tracks);
+                self.home.top_songs_loading = false;
+                self.home.top_songs_complete = true;
+                if matches!(self.page(), Page::TopSongs) {
+                    self.home.top_songs_generation += 1;
+                    self.table_rows.remove(&Page::TopSongs);
+                }
             }
         }
     }
 
     fn load_top_songs(&mut self, force: bool) {
         let period = self.home.top_period;
-        if period == TopPeriod::LastWeek {
-            self.refresh_last_week_top_songs();
+        if period.is_local() {
+            self.refresh_local_top_songs();
             return;
         }
         let idx = period.index();
@@ -7424,8 +7686,8 @@ impl App {
             return;
         }
         self.home.top_period = period;
-        if period == TopPeriod::LastWeek {
-            self.refresh_last_week_top_songs();
+        if period.is_local() {
+            self.refresh_local_top_songs();
             return;
         }
         let idx = period.index();
@@ -7798,6 +8060,7 @@ impl App {
         match &page {
             Page::Home => self.load_home(true),
             Page::TopSongs => self.load_top_songs(true),
+            Page::ListeningStats => self.load_recents(true),
             Page::NewReleases => {
                 self.load_new_releases();
                 self.load_new_release_page(true);
@@ -8885,10 +9148,22 @@ impl App {
             ApiResponse::Devices(result) => {
                 self.devices_loading = false;
                 self.devices_fetched_at = Some(Instant::now());
+                let background = std::mem::take(&mut self.devices_refresh_background);
                 match result {
                     Ok(devices) => {
                         self.devices = devices;
                         self.bind_soloist_device();
+                        if matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
+                            && self.soloist_device_id.is_none()
+                        {
+                            if let Some(wait) = SOLOIST_BIND_RETRIES.get(self.soloist_bind_retries) {
+                                self.soloist_bind_retry_at = Some(Instant::now() + *wait);
+                                self.soloist_bind_retries += 1;
+                            }
+                        } else {
+                            self.soloist_bind_retries = 0;
+                            self.soloist_bind_retry_at = None;
+                        }
                         self.control_devices_stale = true;
                         if let Some((name, since)) = self.pending_transfer_to.clone() {
                             // The receiver's own id keeps another device of the
@@ -8936,11 +9211,26 @@ impl App {
                             self.selected_device = None;
                         }
                     }
-                    Err(error) => self.toast_error(
-                        // Translators: {error} is an error message.
-                        gettext(self.locale, "Couldn't list devices: {error}")
-                            .replace("{error}", &error.to_string()),
-                    ),
+                    Err(error) => {
+                        if background
+                            && !self.show_devices
+                            && matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
+                            && self.soloist_device_id.is_none()
+                            && let Some(wait) = SOLOIST_BIND_RETRIES.get(self.soloist_bind_retries)
+                        {
+                            log::warn!(
+                                "Background Soloist device discovery failed ({error}); retrying in {wait:?}"
+                            );
+                            self.soloist_bind_retry_at = Some(Instant::now() + *wait);
+                            self.soloist_bind_retries += 1;
+                        } else {
+                            self.toast_error(
+                                // Translators: {error} is an error message.
+                                gettext(self.locale, "Couldn't list devices: {error}")
+                                    .replace("{error}", &error.to_string()),
+                            );
+                        }
+                    }
                 }
             }
             ApiResponse::PlaybackState { seq, result } => {
@@ -8951,6 +9241,26 @@ impl App {
                 self.remote_poll_pending = false;
                 match result {
                     Ok(mut state) => {
+                        if self.soloist_resume.is_some() {
+                            if self.soloist_device_id.is_some() {
+                                self.restore_soloist(state.as_ref());
+                            } else if self.soloist_output_switch_at.is_some() {
+                                // The old child is gone. An empty or paused answer
+                                // from Connect must not erase its song in the UI.
+                                if !state.as_ref().is_some_and(|s| {
+                                    s.is_playing
+                                        && s.device.as_ref().map(|d| &d.id)
+                                            != self
+                                                .remote
+                                                .as_ref()
+                                                .and_then(|r| r.state.device.as_ref())
+                                                .map(|d| &d.id)
+                                }) {
+                                    return;
+                                }
+                                self.soloist_resume = None;
+                            }
+                        }
                         if let Some(pushed) = &self.pushed_remote_volume
                             && state
                                 .as_ref()
@@ -10481,6 +10791,12 @@ impl App {
             },
             ApiResponse::Remote { action, result } => {
                 if let RemoteAction::Volume { request } = action {
+                    if self
+                        .crossfade_in_flight
+                        .is_some_and(|(in_flight, _)| in_flight == request)
+                    {
+                        self.crossfade_in_flight = None;
+                    }
                     let Some(pending) = &mut self.pending_remote_volume else {
                         return;
                     };
@@ -11085,7 +11401,7 @@ impl App {
     /// Merges local and Spotify history for the Recent tab.
     fn rebuild_recents(&mut self) {
         self.recents_view = crate::history::merged(self.plays.plays(), &self.recents.items).into();
-        self.refresh_last_week_top_songs();
+        self.refresh_local_top_songs();
     }
 
     /// Adds a page of play history to the Recents tab.
@@ -11677,7 +11993,21 @@ impl App {
     }
 
     fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
+        self.restore_crossfade_volume();
         if self.soloist_waiting() && !self.soloist_recovering() {
+            if self.settings.soloist_enabled
+                && matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
+                && self.soloist_device_id.is_none()
+                && self.remote_elsewhere().is_none()
+            {
+                self.soloist_bind_retries = 0;
+                self.soloist_bind_retry_at = None;
+                self.devices_refresh_background = !self.show_devices;
+                self.devices_fetched_at = None;
+                self.refresh_devices();
+                self.queued_play = Some(request);
+                return;
+            }
             self.clear_play_pending();
             return;
         }
@@ -11887,6 +12217,19 @@ impl App {
             // without an id, a Sonos, may take the play only over its
             // session.
             Target::Remote(None) if !self.local_ready && self.local_player_coming() => {
+                self.queued_play = Some(request);
+            }
+            Target::Remote(None)
+                if self.settings.soloist_enabled
+                    && matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
+                    && self.soloist_device_id.is_none()
+                    && self.remote_elsewhere().is_none() =>
+            {
+                self.soloist_bind_retries = 0;
+                self.soloist_bind_retry_at = None;
+                self.devices_refresh_background = !self.show_devices;
+                self.devices_fetched_at = None;
+                self.refresh_devices();
                 self.queued_play = Some(request);
             }
             Target::Remote(None) if self.remote_elsewhere().is_none() => {
@@ -12346,7 +12689,11 @@ impl App {
                 }
             }
             Target::Remote(device_id) => {
-                if device_id.is_none() && self.remote_fresh().is_none() {
+                if (self.targets_own_soloist()
+                    && self.now_playing_live().is_none()
+                    && self.resume_track.is_some())
+                    || (device_id.is_none() && self.remote_fresh().is_none())
+                {
                     // Nothing is known to be playing anywhere, which is how
                     // a fresh start looks before the local engine is ready:
                     // pick up where the last run left off, the way the
@@ -12373,6 +12720,8 @@ impl App {
     }
 
     fn seek(&mut self, position_ms: u32) {
+        self.last_manual_seek_at = Some(Instant::now());
+        self.restore_crossfade_volume();
         // Dragging the bar under the remembered song moves the point a press
         // of play will resume from; there is no stream to seek yet.
         if self.now_playing_live().is_none() && self.resume_track.is_some() {
@@ -12538,6 +12887,8 @@ impl App {
                         written_at: None,
                         mismatches: 0,
                     });
+                } else {
+                    self.crossfade_in_flight = Some((self.remote_volume_request, Instant::now()));
                 }
                 self.backend.api(ApiRequest::Remote {
                     action: RemoteAction::Volume {
@@ -12559,6 +12910,7 @@ impl App {
         self.crossfade_fade_in = false;
         self.crossfade_last_percent = None;
         self.crossfade_last_sent = None;
+        self.crossfade_in_flight = None;
         if let Some(base) = self.crossfade_base_volume.take() {
             self.apply_crossfade_volume(base, true);
         }
@@ -12586,8 +12938,15 @@ impl App {
         let position_ms = now.position_ms;
         let now_volume = now.volume_percent;
 
+        let uses_soloist_rpc = self.targets_own_soloist() && !self.has_soloist_output_volume();
+        let step_pace = if uses_soloist_rpc {
+            SOLOIST_CROSSFADE_STEP_PACE
+        } else {
+            CROSSFADE_STEP_PACE
+        };
+
         if loading {
-            ctx.request_repaint_after(CROSSFADE_STEP_PACE);
+            ctx.request_repaint_after(step_pace);
             return;
         }
         if !playing || duration_ms < 2_000 {
@@ -12634,6 +12993,9 @@ impl App {
             return;
         }
 
+        if self.crossfade_base_volume.is_none() && now_volume == 0 {
+            return;
+        }
         let base = *self.crossfade_base_volume.get_or_insert(now_volume);
         if base == 0 {
             self.restore_crossfade_volume();
@@ -12642,13 +13004,23 @@ impl App {
         let target_percent = ((f32::from(base) * gain).round() as u8).min(base);
         let due = self
             .crossfade_last_sent
-            .is_none_or(|at| at.elapsed() >= CROSSFADE_STEP_PACE);
-        if due && self.crossfade_last_percent != Some(target_percent) {
+            .is_none_or(|at| at.elapsed() >= step_pace);
+        let in_flight = uses_soloist_rpc
+            && self
+                .crossfade_in_flight
+                .is_some_and(|(_, sent)| sent.elapsed() < Duration::from_secs(1));
+        let delta_ok = !uses_soloist_rpc
+            || target_percent == 0
+            || target_percent == base
+            || self
+                .crossfade_last_percent
+                .is_none_or(|prev| prev.abs_diff(target_percent) >= SOLOIST_CROSSFADE_MIN_DELTA);
+        if due && !in_flight && delta_ok && self.crossfade_last_percent != Some(target_percent) {
             self.crossfade_last_sent = Some(Instant::now());
             self.crossfade_last_percent = Some(target_percent);
             self.apply_crossfade_volume(target_percent, false);
         }
-        ctx.request_repaint_after(CROSSFADE_STEP_PACE);
+        ctx.request_repaint_after(step_pace);
     }
 
     fn reconcile_remote_volume(&mut self, seq: u64, state: Option<&PlaybackState>) {
@@ -13880,6 +14252,22 @@ impl App {
     pub(crate) fn apply(&mut self, action: Action, ctx: &egui::Context) {
         // Covers buttons, row double-clicks, keyboard/media shortcuts and IPC
         // before any optimistic state or queued request can change.
+        if self.settings.soloist_enabled
+            && (self.changes_song_by_hand(&action)
+                || matches!(
+                    &action,
+                    Action::Previous
+                        | Action::TogglePlay
+                        | Action::PlaySearch { .. }
+                        | Action::Transfer(_)
+                        | Action::ActivateReceiver(_)
+                        | Action::Seek(_)
+                        | Action::SeekBy(_)
+                ))
+        {
+            self.last_soloist_choice_at = Some(Instant::now());
+            self.soloist_resume = None;
+        }
         let held = self.soloist_recovering()
             && matches!(
                 &action,
@@ -14168,6 +14556,7 @@ impl App {
                 self.step_resume(true);
             }
             Action::Next => {
+                self.restore_crossfade_volume();
                 self.resume_load = None;
                 // Move the queue head to the playing row immediately. Do not
                 // pop when there is no active playback target.
@@ -14191,6 +14580,7 @@ impl App {
                 }
             }
             Action::Previous => {
+                self.restore_crossfade_volume();
                 self.resume_load = None;
                 // Next names its expected destination so the row moves before
                 // the engine does. Previous has no forward queue row to name;
@@ -14659,6 +15049,8 @@ impl App {
                 }
             }
             Action::RefreshDevices => {
+                self.devices_refresh_background = false;
+                self.soloist_bind_retry_at = None;
                 self.devices_fetched_at = None;
                 self.refresh_devices();
                 self.backend.send(Command::DiscoverReceivers);
@@ -14843,6 +15235,23 @@ impl App {
                 self.settings.home.pulse_range = range;
                 self.mark_settings_dirty();
             }
+            Action::ToggleHomePulseDay => {
+                self.pulse_yesterday = !self.pulse_yesterday;
+            }
+            Action::SetStatsPeriod(period) => {
+                self.stats_period = period;
+            }
+            Action::SetGlassStrength(percent) => {
+                let clamped = percent.clamp(
+                    crate::theme::glass::MIN_PERCENT,
+                    crate::theme::glass::MAX_PERCENT,
+                );
+                if self.settings.glass_strength != clamped {
+                    self.settings.glass_strength = clamped;
+                    self.mark_settings_dirty();
+                }
+                self.apply_theme(ctx);
+            }
             Action::SetHomeLayoutLocked(locked) => {
                 self.settings.home.layout_locked = locked;
                 self.mark_settings_dirty();
@@ -14980,6 +15389,8 @@ impl App {
             Action::ToggleDevicesPopup => {
                 self.show_devices = !self.show_devices;
                 if self.show_devices {
+                    self.devices_refresh_background = false;
+                    self.soloist_bind_retry_at = None;
                     self.refresh_devices();
                     // Receivers waiting on the network are invisible to the
                     // Web API, so look for them ourselves.
@@ -15204,7 +15615,10 @@ impl App {
                 self.soloist_select = enabled;
                 self.soloist_update = None;
                 self.soloist_retries = 0;
-                self.soloist_resume &= enabled;
+                if !enabled {
+                    self.soloist_resume = None;
+                    self.soloist_output_switch_at = None;
+                }
                 self.soloist_give_up();
                 self.soloist_status_at = Instant::now();
                 let key = if enabled {
@@ -16235,58 +16649,117 @@ impl App {
             self.listening = None;
             return;
         }
+        if self.soloist_resume.is_some() && self.soloist_output_switch_at.is_some() {
+            if let Some(held) = &mut self.listening {
+                if let Some(since) = held.playing_since.take() {
+                    held.listened += since.elapsed();
+                }
+                held.last_observed_at = Instant::now();
+            }
+            return;
+        }
         let Some(now) = self.now_playing_live() else {
-            self.listening = None;
+            // An expired remote poll is not a stop. The next confirmed state
+            // can still account for repeats while the window was asleep.
+            if self.remote.is_none() || self.remote_fresh().is_some() {
+                self.listening = None;
+            }
             return;
         };
+        let clock = Instant::now();
         let sequence = now.local.then_some(self.local.track_sequence);
-        let restarted = match &self.listening {
-            Some(held) if held.uri == now.uri => {
-                held.sequence != sequence
-                    || (held.recorded
-                        && held.last_position_ms > 15_000
-                        && now.position_ms < 5_000
-                        && now.playing)
-            }
-            _ => true,
+        // Use actual remote samples for loop detection. The UI clock between
+        // polls is interpolated and stops at the end of the track.
+        let (observed_at, position) = if !now.local
+            && let Some(remote) = &self.remote
+        {
+            (
+                remote.received_at,
+                remote.state.progress_ms.unwrap_or(now.position_ms),
+            )
+        } else {
+            (clock, now.position_ms)
         };
-        let listening = if restarted {
+        let threshold = crate::history::counts_after(now.duration_ms);
+        let duration = u64::from(now.duration_ms);
+        let mut past_loops = 0;
+        let mut phase_ms = 0;
+        let mut restarted = true;
+        if let Some(held) = &self.listening
+            && held.uri == now.uri
+        {
+            restarted = held.sequence != sequence;
+            let elapsed = observed_at.saturating_duration_since(held.last_observed_at);
+            let manual_seek = self.last_manual_seek_at.is_some_and(|at| {
+                at >= held.last_observed_at
+                    || observed_at.saturating_duration_since(at) < OPTIMISTIC_HOLD
+            });
+            if held.recorded && now.playing && held.playing_since.is_some() && !manual_seek {
+                let backwards = held.last_position_ms >= 15_000
+                    && position.saturating_add(15_000) < held.last_position_ms;
+                let elapsed_ms = elapsed.as_millis() as u64;
+                let advanced = u64::from(held.last_position_ms).min(duration) + elapsed_ms;
+                if now.repeat == RepeatMode::Track
+                    && duration >= 30_000
+                    && elapsed <= Duration::from_secs(6 * 3600)
+                    && advanced >= duration + threshold.as_millis() as u64
+                {
+                    restarted = true;
+                    // The old occurrence already counted. Each intervening
+                    // whole loop earned a play; the active loop earns its own.
+                    past_loops = advanced / duration - 1;
+                    phase_ms = advanced % duration;
+                } else if backwards {
+                    restarted = true;
+                    phase_ms = u64::from(position).min(elapsed_ms);
+                }
+            }
+        }
+        if restarted {
             self.listening = Some(Listening {
                 uri: now.uri.clone(),
                 sequence,
-                last_position_ms: now.position_ms,
-                listened: std::time::Duration::ZERO,
-                playing_since: now.playing.then(Instant::now),
+                last_position_ms: position,
+                last_observed_at: observed_at,
+                listened: Duration::from_millis(phase_ms),
+                playing_since: now.playing.then_some(clock),
                 recorded: false,
             });
-            return;
-        } else {
-            self.listening.as_mut().expect("held exists when !restarted")
-        };
-        listening.last_position_ms = now.position_ms;
-        match (now.playing, listening.playing_since) {
-            // Add the completed interval when playback pauses.
+        }
+        let held = self.listening.as_mut().expect("current occurrence");
+        held.last_position_ms = position;
+        held.last_observed_at = observed_at;
+        match (now.playing, held.playing_since) {
             (false, Some(since)) => {
-                listening.listened += since.elapsed();
-                listening.playing_since = None;
+                held.listened += clock.saturating_duration_since(since);
+                held.playing_since = None;
             }
-            (true, None) => listening.playing_since = Some(Instant::now()),
+            (true, None) => held.playing_since = Some(clock),
             _ => {}
         }
-        if listening.recorded {
-            return;
-        }
-        let listened = listening.listened
-            + listening
+        let listened = held.listened
+            + held
                 .playing_since
-                .map(|since| since.elapsed())
+                .map(|since| clock.saturating_duration_since(since))
                 .unwrap_or_default();
-        if listened < crate::history::counts_after(now.duration_ms) {
+        let count_current = !held.recorded && listened >= threshold;
+        if !count_current && past_loops == 0 {
             return;
         }
-        listening.recorded = true;
-        self.plays
-            .record(crate::history::played_track(&now), jiff::Timestamp::now());
+        held.recorded |= count_current;
+        let at = jiff::Timestamp::now();
+        let track = crate::history::played_track(&now);
+        for previous in (1..=past_loops).rev() {
+            let age = duration * previous + phase_ms - threshold.as_millis() as u64;
+            self.plays
+                .record(track.clone(), at - Duration::from_millis(age));
+        }
+        if count_current {
+            self.plays.record(
+                track,
+                at - Duration::from_millis(phase_ms).saturating_sub(threshold),
+            );
+        }
         self.plays.save(&self.files, &self.dirs.history_file());
         self.rebuild_recents();
     }
@@ -19983,22 +20456,36 @@ mod tests {
         assert_eq!(TopPeriod::MediumTerm.index(), 1);
         assert_eq!(TopPeriod::LongTerm.index(), 2);
         assert_eq!(TopPeriod::LastWeek.index(), 3);
+        assert_eq!(TopPeriod::Today.index(), 4);
+        assert_eq!(TopPeriod::Yesterday.index(), 5);
 
         assert_eq!(TopPeriod::from_index(0), TopPeriod::ShortTerm);
         assert_eq!(TopPeriod::from_index(1), TopPeriod::MediumTerm);
         assert_eq!(TopPeriod::from_index(2), TopPeriod::LongTerm);
         assert_eq!(TopPeriod::from_index(3), TopPeriod::LastWeek);
+        assert_eq!(TopPeriod::from_index(4), TopPeriod::Today);
+        assert_eq!(TopPeriod::from_index(5), TopPeriod::Yesterday);
         assert_eq!(TopPeriod::from_index(99), TopPeriod::ShortTerm);
 
         let en = crate::i18n::Locale::English;
-        assert_eq!(TopPeriod::LastWeek.label(en), "Last 7 days");
+        assert_eq!(TopPeriod::Today.label(en), "Today");
+        assert_eq!(TopPeriod::Yesterday.label(en), "Yesterday");
+        assert_eq!(TopPeriod::LastWeek.label(en), "This week");
         assert_eq!(TopPeriod::ShortTerm.label(en), "Last 4 weeks");
         assert_eq!(TopPeriod::MediumTerm.label(en), "Last 6 months");
         assert_eq!(TopPeriod::LongTerm.label(en), "Past year");
 
         assert_eq!(
+            TopPeriod::Today.subtitle(en),
+            "Calculated from your listening today."
+        );
+        assert_eq!(
+            TopPeriod::Yesterday.subtitle(en),
+            "Calculated from your listening yesterday."
+        );
+        assert_eq!(
             TopPeriod::LastWeek.subtitle(en),
-            "Calculated from your listening over the last 7 days."
+            "Calculated from your listening this week (Monday to Sunday)."
         );
         assert_eq!(
             TopPeriod::ShortTerm.subtitle(en),
@@ -20481,6 +20968,85 @@ mod tests {
             .map(|track| track.uri.as_str())
             .collect();
         assert_eq!(uris, vec!["spotify:track:twice", "spotify:track:once"]);
+    }
+
+    #[test]
+    fn set_glass_strength_clamps_updates_palette_and_marks_dirty() {
+        let mut app = connected_listener();
+        let ctx = egui::Context::default();
+        app.apply(Action::SetTheme(crate::settings::ThemeChoice::Glass), &ctx);
+        app.settings_dirty = false;
+
+        app.apply(Action::SetGlassStrength(160), &ctx);
+        assert_eq!(app.settings.glass_strength, 160);
+        assert_eq!(app.palette, Palette::glass_at(1.6));
+        assert!(app.settings_dirty);
+
+        app.apply(Action::SetGlassStrength(255), &ctx);
+        assert_eq!(
+            app.settings.glass_strength,
+            crate::theme::glass::MAX_PERCENT
+        );
+        app.apply(Action::SetGlassStrength(5), &ctx);
+        assert_eq!(
+            app.settings.glass_strength,
+            crate::theme::glass::MIN_PERCENT
+        );
+    }
+
+    #[test]
+    fn local_period_bounds_respect_monday_to_sunday_today_and_yesterday() {
+        let wed = jiff::civil::date(2026, 11, 18);
+        assert_eq!(App::local_period_bounds(TopPeriod::Today, wed), (wed, wed));
+        assert_eq!(
+            App::local_period_bounds(TopPeriod::Yesterday, wed),
+            (jiff::civil::date(2026, 11, 17), jiff::civil::date(2026, 11, 17))
+        );
+        assert_eq!(
+            App::local_period_bounds(TopPeriod::LastWeek, wed),
+            (jiff::civil::date(2026, 11, 16), wed)
+        );
+    }
+
+    #[test]
+    fn manual_skip_restores_crossfade_base_volume() {
+        let mut app = headless_app();
+        app.local.connected = true;
+        app.local.playback = Playback::Playing;
+        app.crossfade_base_volume = Some(75);
+        app.crossfade_last_percent = Some(10);
+        app.local.volume = percent_to_volume(10);
+        app.apply(Action::Next, &egui::Context::default());
+        assert_eq!(app.crossfade_base_volume, None);
+        assert_eq!(app.local.volume, percent_to_volume(75));
+    }
+
+    #[test]
+    fn background_soloist_device_discovery_failure_schedules_retry_without_toast() {
+        let mut app = connected_listener();
+        app.settings.soloist_enabled = true;
+        app.soloist_status = crate::soloist::Status::Ready {
+            name: "Spotifast Soloist".into(),
+            version: "1.0".into(),
+            expires: u64::MAX,
+        };
+        app.show_devices = false;
+        app.devices_refresh_background = true;
+
+        app.handle_api(ApiResponse::Devices(Err(crate::api::ApiError::Network(
+            "timeout".into(),
+        ))));
+        assert!(app.toasts.is_empty());
+        assert!(app.soloist_bind_retry_at.is_some());
+        assert_eq!(app.soloist_bind_retries, 1);
+
+        // Once retries are exhausted, a failure notifies the user.
+        app.soloist_bind_retries = SOLOIST_BIND_RETRIES.len();
+        app.devices_refresh_background = true;
+        app.handle_api(ApiResponse::Devices(Err(crate::api::ApiError::Network(
+            "timeout".into(),
+        ))));
+        assert_eq!(app.toasts.len(), 1);
     }
 
     fn connected_listener() -> App {
@@ -25551,17 +26117,113 @@ mod tests {
         app.backend.shutdown();
     }
 
+    fn switch_soloist_output(app: &mut App, was_playing: bool) {
+        use crate::soloist::Update;
+        let saved = app.soloist_status.clone();
+        app.on_soloist(Update::OutputSwitching {
+            uri: Some("spotify:track:kept".into()),
+            position_ms: Some(42_000),
+            was_playing,
+            captured_at: Instant::now(),
+        });
+        assert!(app.soloist_resume.is_some());
+        app.on_soloist(Update::Status(saved));
+        app.bind_soloist_device();
+    }
+
+    #[test]
+    fn output_switch_restores_a_reset_clock_once_after_confirming_the_track() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-reset-clock");
+        switch_soloist_output(&mut app, true);
+        let reply = PlaybackState {
+            device: Some(app.devices[0].clone()),
+            item: Some(queued_song("spotify:track:kept")),
+            progress_ms: Some(0),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            app.handle_api(ApiResponse::PlaybackState {
+                seq: app.remote_poll_seq,
+                result: Ok(Some(reply.clone())),
+            });
+        }
+        assert!(app.soloist_resume.is_none());
+        assert!(app.last_manual_seek_at.is_some());
+        assert_eq!(app.pending_remote_position.unwrap().0, 42_000);
+        assert!(
+            matches!(app.backend.take_remote_play_requests().as_slice(), [ApiRequest::Remote {
+            action: RemoteAction::Play, device_id: Some(id), position_ms: 42_000, play: None, ..
+        }] if id == "own")
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn lost_output_switch_item_keeps_its_position_and_pause_state() {
+        for (name, playing) in [
+            ("soloist-lost-playing", true),
+            ("soloist-lost-paused", false),
+        ] {
+            let (_ctx, mut app) = listening_on_soloist(name);
+            switch_soloist_output(&mut app, playing);
+            app.handle_api(ApiResponse::PlaybackState {
+                seq: app.remote_poll_seq,
+                result: Ok(None),
+            });
+            assert!(app.soloist_resume.is_none());
+            let requests = app.backend.take_remote_play_requests();
+            if playing {
+                assert!(
+                    matches!(requests.as_slice(), [ApiRequest::Remote { play: Some(request), .. }]
+                    if request.position_ms == 42_000 && request.uris == ["spotify:track:kept"])
+                );
+            } else {
+                assert!(requests.is_empty());
+                assert_eq!(app.resume_position_ms, 42_000);
+            }
+            app.backend.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_skip_or_transfer_after_rebinding_cancels_restoration() {
+        for (name, action) in [
+            ("soloist-cancel-skip", Action::Next),
+            (
+                "soloist-cancel-transfer",
+                Action::Transfer("speaker".into()),
+            ),
+        ] {
+            let (ctx, mut app) = listening_on_soloist(name);
+            switch_soloist_output(&mut app, true);
+            app.apply(action, &ctx);
+            assert!(app.soloist_resume.is_none());
+            app.handle_api(ApiResponse::PlaybackState {
+                seq: app.remote_poll_seq,
+                result: Ok(None),
+            });
+            assert!(app.backend.take_remote_play_requests().is_empty());
+            app.backend.shutdown();
+        }
+    }
+
     /// Pressing Try again after the retries ran out still picks the song up.
     #[test]
     fn try_again_resumes_what_soloist_was_playing() {
         use crate::soloist::{Failure, Status, Update};
         let (ctx, mut app) = listening_on_soloist("soloist-try-again-resumes");
-        app.soloist_resume = true;
+        app.soloist_resume = Some(SoloistResumeSnapshot {
+            uri: Some("spotify:track:kept".into()),
+            context_uri: None,
+            position_ms: 42_000,
+            was_playing: true,
+            captured_at: Instant::now(),
+        });
         app.on_soloist(Update::Status(Status::Failed(Failure::KeyStore)));
         app.apply(Action::RetrySoloist, &ctx);
-        assert!(app.soloist_resume);
+        assert_eq!(app.soloist_resume.as_ref().unwrap().position_ms, 42_000);
         app.apply(Action::SetSoloist(false), &ctx);
-        assert!(!app.soloist_resume);
+        assert!(app.soloist_resume.is_none());
         app.backend.shutdown();
     }
 
@@ -26977,7 +27639,10 @@ mod tests {
             assert!(app.settings.custom_theme_cache.is_none());
             if choice != ThemeChoice::System {
                 assert_eq!(app.palette.dark, choice != ThemeChoice::Light);
-                assert_eq!(app.palette.glass, choice == ThemeChoice::Glass);
+                assert_eq!(
+                    app.palette.glass,
+                    matches!(choice, ThemeChoice::Glass | ThemeChoice::SpotifastModern)
+                );
             }
         }
         // Glass is dark to egui, and a palette file chosen after it is solid.
@@ -26992,6 +27657,31 @@ mod tests {
         app.apply_theme(&ctx);
         assert_eq!(app.palette, Palette::glass());
         assert_eq!(ctx.theme(), egui::Theme::Dark);
+    }
+
+    #[test]
+    fn modern_opacity_clamps_and_preserves_album_art() {
+        let mut app = test_app("modern-opacity");
+        let ctx = egui::Context::default();
+        app.apply(Action::SetTheme(ThemeChoice::SpotifastModern), &ctx);
+        app.accents.insert("cover".into(), Color32::RED);
+        app.accent_pending.insert("loading".into());
+        app.last_now_playing_art = Some((Color32::RED, None));
+        for (percent, clamped) in [
+            (0, theme::glass::MIN_PERCENT),
+            (255, theme::glass::MAX_PERCENT),
+        ] {
+            app.settings.glass_strength = percent;
+            app.apply_theme(&ctx);
+            assert_eq!(
+                app.palette,
+                Palette::spotifast_modern_at(theme::glass::strength(clamped))
+            );
+            assert_eq!(app.accents.get("cover"), Some(&Color32::RED));
+            assert!(app.accent_pending.contains("loading"));
+            assert_eq!(app.last_now_playing_art, Some((Color32::RED, None)));
+        }
+        app.backend.shutdown();
     }
 
     #[test]
@@ -35730,7 +36420,7 @@ mod tests {
             playback: Playback::Playing,
             repeat: RepeatMode::Track,
             track_sequence: 1,
-            position_ms: 45_000,
+            position_ms: 130_000,
             track: Some(crate::player::LocalTrack {
                 uri: "spotify:track:loop".into(),
                 title: "Loop".into(),
@@ -35745,8 +36435,9 @@ mod tests {
         app.note_listening();
         assert_eq!(app.track_play_count("spotify:track:loop"), 1);
 
-        // Simulate track looping back to start even if sequence was unchanged or remote restarted.
-        app.local.position_ms = 1_000;
+        // A ten-second Soloist poll can first see the repeat eight seconds in.
+        app.listening.as_mut().unwrap().last_observed_at = Instant::now() - Duration::from_secs(10);
+        app.local.position_ms = 8_000;
         app.note_listening();
         assert!(
             !app.listening.as_ref().unwrap().recorded,
@@ -35759,6 +36450,70 @@ mod tests {
 
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(state_dir);
+    }
+
+    fn recorded_repeat(name: &str) -> App {
+        let mut app = test_app(name);
+        app.local_ready = true;
+        app.local = LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            repeat: RepeatMode::Track,
+            position_ms: 40_000,
+            track: Some(crate::player::LocalTrack {
+                uri: "spotify:track:repeat".into(),
+                duration_ms: 60_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.note_listening();
+        app.listening.as_mut().unwrap().playing_since =
+            Some(Instant::now() - Duration::from_secs(31));
+        app.note_listening();
+        assert_eq!(app.plays.plays().len(), 1);
+        app
+    }
+
+    #[test]
+    fn background_repeat_counts_each_crossed_threshold_and_reanchors_the_current_loop() {
+        let mut app = recorded_repeat("background-repeats");
+        // 40s into a 60s track, then 150s away: two more complete
+        // occurrences and ten seconds earned towards the current one.
+        app.listening.as_mut().unwrap().last_observed_at =
+            Instant::now() - Duration::from_secs(150);
+        app.local.position_ms = 10_000;
+        app.note_listening();
+        assert_eq!(app.plays.plays().len(), 3);
+        let times: Vec<_> = app.plays.plays()[..2]
+            .iter()
+            .map(|play| {
+                play.played_at
+                    .as_deref()
+                    .unwrap()
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_millisecond()
+            })
+            .collect();
+        assert_eq!(times[0] - times[1], 60_000);
+        assert!(!app.listening.as_ref().unwrap().recorded);
+        app.listening.as_mut().unwrap().playing_since =
+            Some(Instant::now() - Duration::from_secs(21));
+        app.note_listening();
+        app.note_listening();
+        assert_eq!(app.plays.plays().len(), 4);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_manual_seek_back_does_not_start_a_second_occurrence() {
+        let mut app = recorded_repeat("manual-repeat-seek");
+        app.seek(8_000);
+        app.note_listening();
+        assert!(app.listening.as_ref().unwrap().recorded);
+        assert_eq!(app.plays.plays().len(), 1);
+        app.backend.shutdown();
     }
 
     #[test]

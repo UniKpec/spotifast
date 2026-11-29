@@ -2300,7 +2300,7 @@ fn track_row_contents(
     // Top-songs local play counter + popularity / release year badges.
     if cols.stats > 0.0 {
         let stats_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(cols.stats - 8.0, row_height));
-        let local_plays = app.track_play_count(row.item.uri());
+        let local_plays = app.top_track_play_count(row.item.uri());
         let meta_text = match row.item {
             PlayableItem::Track(track) => {
                 let pop = track.popularity;

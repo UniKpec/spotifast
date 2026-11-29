@@ -126,7 +126,7 @@ impl AudioControl {
     /// another Spotify client. Natural track changes retain gapless audio.
     pub(crate) fn handle_player_event(&self, event: &PlayerEvent) {
         match event {
-            PlayerEvent::TrackChanged { .. } => self.track_changed(),
+            PlayerEvent::TrackChanged { .. } | PlayerEvent::Playing { .. } => self.track_changed(),
             PlayerEvent::Seeked { .. } => {
                 let target = self.target.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(sink) = target.sink.upgrade() {
@@ -139,7 +139,9 @@ impl AudioControl {
                 // the decoder is already sending audio from the new position.
                 self.track_changed();
             }
-            PlayerEvent::Stopped { .. } => self.stopped(),
+            PlayerEvent::Stopped { .. }
+            | PlayerEvent::Unavailable { .. }
+            | PlayerEvent::AudioKeyUnavailable { .. } => self.stopped(),
             _ => {}
         }
     }
@@ -523,6 +525,25 @@ impl Underruns {
 }
 
 impl Output {
+    fn run_with_retry(&mut self, control: &AudioControl) -> Result<bool, OpenError> {
+        const RETRY_DELAYS_MS: [u64; 6] = [150, 200, 250, 300, 300, 300];
+        let mut last = self.run(control);
+        if last.as_ref().is_ok_and(|_| !self.device.failed()) {
+            return last;
+        }
+        for delay_ms in RETRY_DELAYS_MS {
+            if control.reset_output.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(delay_ms));
+            last = self.run(control);
+            if last.as_ref().is_ok_and(|_| !self.device.failed()) {
+                return last;
+            }
+        }
+        last
+    }
+
     fn failed(&self) -> bool {
         self.device.failed()
     }
@@ -727,7 +748,7 @@ impl RodioSink {
         fastframe_audio::raise_feeder_priority();
         match &mut self.output {
             Some(output) => {
-                if output.run(&self.control)? {
+                if output.run_with_retry(&self.control)? {
                     self.applied_volume = -1.0;
                 }
             }
@@ -881,7 +902,7 @@ impl Sink for RodioSink {
             // went away or a stream that stopped asking for sound: the
             // output moves to the one to use now and the music carries on.
             // Only an output that will not open stops it.
-            match output.run(&self.control) {
+            match output.run_with_retry(&self.control) {
                 Ok(replaced) if !output.failed() => {
                     if replaced {
                         self.applied_volume = -1.0;
@@ -1816,5 +1837,36 @@ mod tests {
         queued.wait_for_room(100);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(queued.wake_at.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn audio_control_releases_track_wait_on_unavailable_and_playing_events() {
+        let control = AudioControl::new(100);
+        let track_id = librespot_core::SpotifyUri::from_uri("spotify:track:14XWXWv5FoCbFzLksawpEe")
+            .unwrap();
+        control.interrupt();
+        assert!(control.waiting_for_track());
+        control.handle_player_event(&PlayerEvent::Unavailable {
+            play_request_id: 0,
+            track_id: track_id.clone(),
+        });
+        assert!(!control.waiting_for_track());
+
+        control.interrupt();
+        assert!(control.waiting_for_track());
+        control.handle_player_event(&PlayerEvent::Playing {
+            play_request_id: 0,
+            track_id: track_id.clone(),
+            position_ms: 0,
+        });
+        assert!(!control.waiting_for_track());
+
+        control.interrupt();
+        assert!(control.waiting_for_track());
+        control.handle_player_event(&PlayerEvent::AudioKeyUnavailable {
+            play_request_id: 0,
+            track_id,
+        });
+        assert!(!control.waiting_for_track());
     }
 }

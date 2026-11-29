@@ -153,6 +153,13 @@ pub enum Update {
     Status(Status),
     Audio(bool),
     OutputVolume,
+    #[cfg(any(windows, test))]
+    OutputSwitching {
+        uri: Option<String>,
+        position_ms: Option<u32>,
+        was_playing: bool,
+        captured_at: Instant,
+    },
     Changed {
         queue: bool,
     },
@@ -316,6 +323,7 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
                 })
                 .await
                 .context(Failure::Download)?;
+                notify(Update::Status(Status::Starting));
                 if trial.is_bad(&build.digest) {
                     log::warn!(
                         "Spotify still serves Soloist {}, which kept crashing on this computer",
@@ -338,6 +346,8 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
     let keep = install::kept(&root, &build).await;
     let _ = install::collect(&root, &keep).await;
     let mut expired_retries = 0;
+    #[cfg(windows)]
+    let mut output_cooldown_until: Option<Instant> = None;
     loop {
         if *stopped.borrow() {
             return Ok(());
@@ -355,6 +365,8 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
                 client: &client,
                 audio_config: &audio_config,
                 output_volume: &output_volume,
+                #[cfg(windows)]
+                output_cooldown_until,
             },
             stopped.clone(),
         )
@@ -379,6 +391,10 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
         };
         match outcome {
             Outcome::Stopped => return Ok(()),
+            #[cfg(windows)]
+            Outcome::OutputChanged => {
+                output_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
+            }
             Outcome::Crashed { early } => {
                 if !early || !bad_now(&root, &build).await? {
                     bail!(Failure::Stopped);
@@ -470,6 +486,8 @@ fn early_crash(code: Option<i32>, played: bool, ran: Duration) -> bool {
 
 enum Outcome {
     Stopped,
+    #[cfg(windows)]
+    OutputChanged,
     Update(install::Build),
     Expired,
     /// The player exited by itself after its API came up.
@@ -488,6 +506,252 @@ struct Player<'a> {
     client: &'a Client,
     audio_config: &'a crate::player::EngineConfig,
     output_volume: &'a OutputVolume,
+    #[cfg(windows)]
+    output_cooldown_until: Option<Instant>,
+}
+
+/// windows-sys supplies IUnknown and COM, but no Core Audio interfaces.
+#[cfg(windows)]
+mod windows_output {
+    use std::{
+        ffi::c_void,
+        ptr::{self, NonNull},
+    };
+    use windows_sys::{
+        Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize,
+        },
+        core::{GUID, HRESULT, IUnknown_Vtbl},
+    };
+
+    type Raw = *mut c_void;
+    type Out = *mut Raw;
+    // Prefixes of the Windows SDK's mmdeviceapi.h and audiopolicy.h vtables.
+    // Unused slots have the same size/alignment as an extern system function.
+    #[repr(C)]
+    struct Enumerator {
+        unknown: IUnknown_Vtbl,
+        enum_endpoints: usize,
+        default_endpoint: unsafe extern "system" fn(Raw, i32, i32, Out) -> HRESULT,
+    }
+    #[repr(C)]
+    struct Endpoint {
+        unknown: IUnknown_Vtbl,
+        activate: unsafe extern "system" fn(Raw, *const GUID, u32, Raw, Out) -> HRESULT,
+        open_properties: usize,
+        get_id: unsafe extern "system" fn(Raw, *mut *mut u16) -> HRESULT,
+    }
+    #[repr(C)]
+    struct SessionManager {
+        unknown: IUnknown_Vtbl,
+        session_and_volume: [usize; 2],
+        sessions: unsafe extern "system" fn(Raw, Out) -> HRESULT,
+    }
+    #[repr(C)]
+    struct Sessions {
+        unknown: IUnknown_Vtbl,
+        count: unsafe extern "system" fn(Raw, *mut i32) -> HRESULT,
+        get: unsafe extern "system" fn(Raw, i32, Out) -> HRESULT,
+    }
+    #[repr(C)]
+    struct Control {
+        unknown: IUnknown_Vtbl,
+        state: unsafe extern "system" fn(Raw, *mut i32) -> HRESULT,
+        // Remaining eight control methods, then the two Control2 identifiers.
+        properties: [usize; 10],
+        process_id: unsafe extern "system" fn(Raw, *mut u32) -> HRESULT,
+    }
+
+    struct Interface<V>(NonNull<*const V>);
+    impl<V> Interface<V> {
+        // The caller pairs V with the IID/return type of a COM out parameter.
+        unsafe fn get(call: impl FnOnce(Out) -> HRESULT) -> Option<Self> {
+            let mut raw = ptr::null_mut();
+            if call(&mut raw) < 0 {
+                return None;
+            }
+            NonNull::new(raw.cast()).map(Self)
+        }
+        fn raw(&self) -> Raw {
+            self.0.as_ptr().cast()
+        }
+        fn methods(&self) -> &V {
+            // Every live COM interface begins with its vtable pointer.
+            unsafe { &**self.0.as_ptr() }
+        }
+    }
+    impl<V> Drop for Interface<V> {
+        fn drop(&mut self) {
+            unsafe {
+                let unknown = *self.0.as_ptr().cast::<*const IUnknown_Vtbl>();
+                ((*unknown).Release)(self.raw());
+            }
+        }
+    }
+
+    fn active_session(endpoint: &Interface<Endpoint>, pid: u32) -> Option<bool> {
+        const MANAGER: GUID = GUID::from_u128(0x77aa99a0_1bd6_484f_8bc7_2c654c9a9b6f);
+        const CONTROL: GUID = GUID::from_u128(0xbfb7ff88_7239_4fc9_8fa2_07c950be9c6d);
+        // All interfaces stay on this thread, inside its COM apartment.
+        unsafe {
+            let manager = Interface::<SessionManager>::get(|out| {
+                (endpoint.methods().activate)(
+                    endpoint.raw(),
+                    &MANAGER,
+                    CLSCTX_ALL,
+                    ptr::null_mut(),
+                    out,
+                )
+            })?;
+            let sessions =
+                Interface::<Sessions>::get(|out| (manager.methods().sessions)(manager.raw(), out))?;
+            let mut count = 0;
+            if (sessions.methods().count)(sessions.raw(), &mut count) < 0 {
+                return None;
+            }
+            for index in 0..count {
+                let Some(session) = Interface::<IUnknown_Vtbl>::get(|out| {
+                    (sessions.methods().get)(sessions.raw(), index, out)
+                }) else {
+                    continue;
+                };
+                let Some(control) = Interface::<Control>::get(|out| {
+                    (session.methods().QueryInterface)(session.raw(), &CONTROL, out)
+                }) else {
+                    continue;
+                };
+                let mut owner = 0;
+                let mut state = 0;
+                if (control.methods().process_id)(control.raw(), &mut owner) >= 0
+                    && owner == pid
+                    && (control.methods().state)(control.raw(), &mut state) >= 0
+                    && state == 1
+                {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    pub(super) fn probe(candidate: Option<&str>, pid: Option<u32>) -> Option<(String, bool)> {
+        const ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
+        const INTERFACE: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() }
+            }
+        }
+        unsafe {
+            if CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) < 0 {
+                return None;
+            }
+            let _apartment = Apartment;
+            let enumerator = Interface::<Enumerator>::get(|out| {
+                CoCreateInstance(&ENUMERATOR, ptr::null_mut(), CLSCTX_ALL, &INTERFACE, out)
+            })?;
+            // eRender / eConsole, the default playback endpoint used by WASAPI.
+            let endpoint = Interface::<Endpoint>::get(|out| {
+                (enumerator.methods().default_endpoint)(enumerator.raw(), 0, 0, out)
+            })?;
+            let mut wide = ptr::null_mut();
+            if (endpoint.methods().get_id)(endpoint.raw(), &mut wide) < 0 || wide.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            while *wide.add(len) != 0 {
+                len += 1;
+            }
+            let id = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
+            CoTaskMemFree(wide.cast());
+            let migrated = candidate == Some(id.as_str())
+                && pid.and_then(|pid| active_session(&endpoint, pid)) == Some(true);
+            Some((id, migrated))
+        }
+    }
+}
+
+#[cfg(windows)]
+struct OutputWatch {
+    initial: Option<String>,
+    pending: Option<(String, Instant)>,
+    cooldown_until: Option<Instant>,
+    interval: tokio::time::Interval,
+}
+
+#[cfg(windows)]
+impl OutputWatch {
+    async fn new(cooldown_until: Option<Instant>) -> Self {
+        let initial =
+            tokio::task::spawn_blocking(|| windows_output::probe(None, None).map(|(id, _)| id))
+                .await
+                .ok()
+                .flatten();
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            initial,
+            pending: None,
+            cooldown_until,
+            interval,
+        }
+    }
+
+    async fn wait(&mut self) {
+        self.interval.tick().await;
+    }
+
+    async fn changed(&mut self, pid: Option<u32>) -> bool {
+        if self
+            .cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            self.pending = None;
+            return false;
+        }
+        let candidate = self.pending.as_ref().map(|(id, _)| id.clone());
+        let Some((current, migrated)) =
+            tokio::task::spawn_blocking(move || windows_output::probe(candidate.as_deref(), pid))
+                .await
+                .ok()
+                .flatten()
+        else {
+            self.pending = None;
+            return false;
+        };
+        if self.initial.is_none() || migrated {
+            self.pending = None;
+            self.initial = Some(current);
+            return false;
+        }
+        if self.initial.as_deref() == Some(current.as_str()) {
+            self.pending = None;
+            return false;
+        }
+        match &self.pending {
+            Some((id, since)) if id == &current => since.elapsed() >= Duration::from_millis(250),
+            _ => {
+                self.pending = Some((current, Instant::now()));
+                false
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct OutputWatch;
+
+#[cfg(not(windows))]
+impl OutputWatch {
+    async fn wait(&mut self) {
+        std::future::pending::<()>().await;
+    }
+
+    async fn changed(&mut self, _pid: Option<u32>) -> bool {
+        false
+    }
 }
 struct CancelDownload(tokio::task::AbortHandle);
 impl Drop for CancelDownload {
@@ -507,6 +771,8 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         client,
         audio_config,
         output_volume,
+        #[cfg(windows)]
+        output_cooldown_until,
     } = player;
     for file in ["ws.addr", "ws.port"] {
         let _ = tokio::fs::remove_file(data.join(file)).await;
@@ -597,14 +863,15 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         let mut socket = tokio::time::timeout(Duration::from_secs(5), protocol::connect(port))
             .await
             .context(Failure::SlowStart)??;
+        protocol::send(&mut socket, json!({"command":"get_auth_state"})).await?;
         install::adopt(root, build).await?;
         api_up = true;
         on_trial = install::trial(root).await.on_trial(&build.digest);
         client.listening(Some(port));
-        notify(Update::Status(Status::Pairing {
-            name: name.into(),
-            version: build.version.clone(),
-        }));
+        let mut auth_retry = 0;
+        let mut auth_due = tokio::time::Instant::now() + Duration::from_secs(2);
+        #[cfg(windows)]
+        let mut playback = protocol::OutputPlayback::default();
         let mut audio_tick = tokio::time::interval(Duration::from_millis(250));
         let mut audio_routed = false;
         let mut repairs = audio::Repairs::default();
@@ -614,7 +881,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         let mut idle = false;
         let mut active = true;
         let mut player_idle = false;
-        let mut logged_in = false;
+        let mut logged_in = None;
         let mut pending = None;
         let mut downloading: Option<tokio::task::JoinHandle<Result<install::Build>>> = None;
         let mut cancel_download = None;
@@ -623,13 +890,36 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         let mut changed = Instant::now() - Duration::from_secs(10);
         let mut changes = tokio::time::interval(Duration::from_millis(400));
         changes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_position_ms: Option<u32> = None;
         let mut pending_change = false;
         let mut pending_queue = false;
         let mut last_reconnect = None;
+        #[cfg(windows)]
+        let mut output_watch = OutputWatch::new(output_cooldown_until).await;
+        #[cfg(not(windows))]
+        let mut output_watch = OutputWatch;
         loop {
             let mut reconnected = false;
             tokio::select! {
                 _ = stopped.changed() => return Ok(Outcome::Stopped),
+                _ = tokio::time::sleep_until(auth_due), if logged_in.is_none() => {
+                    reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_auth_state"})).await?;
+                    let delay = [4, 6, 10][auth_retry];
+                    auth_retry = (auth_retry + 1).min(2);
+                    auth_due = tokio::time::Instant::now() + Duration::from_secs(delay);
+                }
+                _ = output_watch.wait(), if logged_in == Some(true) => {
+                    if output_watch.changed(child.id()).await {
+                        log::info!("Windows default audio output changed; restarting Soloist to follow the new device");
+                        #[cfg(windows)]
+                        {
+                            let captured_at = Instant::now();
+                            playback.freeze(port).await;
+                            notify(Update::OutputSwitching { uri: playback.uri, position_ms: playback.position_ms, was_playing: playback.playing, captured_at });
+                            return Ok(Outcome::OutputChanged);
+                        }
+                    }
+                }
                 _ = audio_tick.tick(), if bridge.is_some() => {
                     let bridge = bridge.as_ref().expect("audio bridge");
                     if bridge.failed() {
@@ -652,7 +942,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                         log::warn!("Soloist did not return to its rebuilt audio route");
                         bail!(Failure::AudioLost);
                     }
-                    if source_volume.maintain(logged_in && bridge.owns_output_volume(), Instant::now())? {
+                    if source_volume.maintain(logged_in == Some(true) && bridge.owns_output_volume(), Instant::now())? {
                         reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":100})).await?;
                         reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
                     }
@@ -671,8 +961,8 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     notify(Update::Changed { queue: std::mem::take(&mut pending_queue) });
                 }
                 _ = tick.tick() => {
-                    reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_auth_state"})).await?;
-                    if logged_in { reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?; }
+                    if logged_in.is_some() { reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_auth_state"})).await?; }
+                    if logged_in == Some(true) { reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?; }
                     if on_trial && started.elapsed() >= install::TRIAL { prove(root, build).await?; on_trial = false; }
                     let mut current = build.clone();
                     current.checked = checked;
@@ -710,8 +1000,10 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     let (message, received_after_reconnect) = message?;
                     reconnected |= received_after_reconnect;
                     if let Some(message) = message {
+                        #[cfg(windows)]
+                        playback.observe(&message);
                         let owned = bridge.as_ref().is_some_and(|bridge| bridge.owns_output_volume());
-                        let (restore, kept) = listening_volume.observe(&message, logged_in && !owned, output_volume, Instant::now());
+                        let (restore, kept) = listening_volume.observe(&message, logged_in == Some(true) && !owned, output_volume, Instant::now());
                         if kept { notify(Update::OutputVolume); }
                         if let Some(bridge) = &bridge { bridge.update(&message); }
                         if let Some(volume) = restore {
@@ -719,22 +1011,25 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
                         }
                         if source_volume.observe(&message, output_volume) { notify(Update::OutputVolume); }
-                        if source_volume.maintain(logged_in && message["logged_in"] != false && bridge.as_ref().is_some_and(|bridge| bridge.owns_output_volume()), Instant::now())? {
+                        if source_volume.maintain(logged_in == Some(true) && message["logged_in"] != false && bridge.as_ref().is_some_and(|bridge| bridge.owns_output_volume()), Instant::now())? {
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":100})).await?;
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
                         }
                         let kind = message["type"].as_str().unwrap_or_default();
                         if let Some(value) = message["is_active"].as_bool() { active = value; client.active(active); }
-                        if kind == "auth_state" {
-                            let authenticated = message["logged_in"].as_bool().unwrap_or(false);
-                            if authenticated != logged_in {
-                                logged_in = authenticated;
-                                if logged_in {
-                                    notify(Update::Status(Status::Ready { name: name.into(), version: build.version.clone(), expires: build.built + 90 * install::DAY }));
-                                    if let Some(bridge) = &bridge { notify(Update::Audio(bridge.routed())); }
-                                    reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
-                                }
-                                else { client.bind(None); notify(Update::Status(Status::Pairing { name: name.into(), version: build.version.clone() })); }
+                        if let Some(authenticated) = protocol::reported_login(&message)
+                            && logged_in != Some(authenticated)
+                        {
+                            logged_in = Some(authenticated);
+                            if authenticated {
+                                notify(Update::Status(Status::Ready {
+                                    name: name.into(), version: build.version.clone(), expires: build.built + 90 * install::DAY,
+                                }));
+                                if let Some(bridge) = &bridge { notify(Update::Audio(bridge.routed())); }
+                                reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
+                            } else {
+                                client.bind(None);
+                                notify(Update::Status(Status::Pairing { name: name.into(), version: build.version.clone() }));
                             }
                         }
                         // Pausing retains the queue and context in the live child.
@@ -748,9 +1043,12 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                             }
                         }
                         idle = !active || player_idle;
-                        if matches!(kind, "track_changed" | "playback_changed" | "device_changed" | "context_changed" | "options_changed" | "queue_changed" | "position_sync" | "volume_changed") {
+                        let wrapped = protocol::event_position(&message).is_some_and(|position| {
+                            last_position_ms.replace(position).is_some_and(|old| position.saturating_add(15_000) < old)
+                        });
+                        if wrapped || matches!(kind, "track_changed" | "playback_changed" | "device_changed" | "context_changed" | "options_changed" | "queue_changed" | "position_sync" | "volume_changed") {
                             pending_queue |= matches!(kind, "queue_changed" | "track_changed" | "options_changed");
-                            if changed.elapsed() >= Duration::from_millis(400) {
+                            if wrapped || changed.elapsed() >= Duration::from_millis(400) {
                                 changed = Instant::now();
                                 pending_change = false;
                                 notify(Update::Changed { queue: std::mem::take(&mut pending_queue) });
@@ -766,6 +1064,10 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     bail!(Failure::Unstable);
                 }
                 last_reconnect = Some(Instant::now());
+                logged_in = None;
+                auth_retry = 0;
+                auth_due = tokio::time::Instant::now() + Duration::from_secs(2);
+                protocol::send(&mut socket, json!({"command":"get_auth_state"})).await?;
                 notify(Update::Changed { queue: true });
             }
             if idle && let Some(next) = pending.take() {

@@ -206,14 +206,26 @@ impl Palette {
     }
 
     pub fn spotifast_modern() -> Self {
+        Self::spotifast_modern_at(1.0)
+    }
+
+    pub fn spotifast_modern_at(strength: f32) -> Self {
+        let strength = strength.clamp(
+            glass::strength(glass::MIN_PERCENT),
+            glass::strength(glass::MAX_PERCENT),
+        );
+        let sheet_scale = glass::sheet_scale(strength);
+        let sheet = |r: u8, g: u8, b: u8, alpha: u8| {
+            Color32::from_rgba_unmultiplied(r, g, b, alpha).gamma_multiply(sheet_scale)
+        };
         Self {
             dark: true,
             window: Color32::from_rgb(0x0b, 0x0c, 0x10),
             panel: Color32::from_rgb(0x13, 0x15, 0x1c),
-            surface: Color32::from_rgb(0x1b, 0x1f, 0x28),
-            surface_hover: Color32::from_rgb(0x25, 0x2a, 0x36),
-            surface_active: Color32::from_rgb(0x2e, 0x34, 0x43),
-            outline: Color32::from_rgb(0x2a, 0x30, 0x3e),
+            surface: sheet(0x1b, 0x1f, 0x28, 0xe6),
+            surface_hover: sheet(0x25, 0x2a, 0x36, 0xe6),
+            surface_active: sheet(0x2e, 0x34, 0x43, 0xe6),
+            outline: sheet(0x2a, 0x30, 0x3e, 0xe6),
             text: Color32::from_rgb(0xf4, 0xf6, 0xf9),
             secondary: Color32::from_rgb(0xad, 0xb5, 0xc2),
             dim: Color32::from_rgb(0x70, 0x79, 0x89),
@@ -222,11 +234,11 @@ impl Palette {
             on_accent: Color32::from_rgb(0x0a, 0x14, 0x0e),
             danger: Color32::from_rgb(0xf5, 0x71, 0x7f),
             warning: Color32::from_rgb(0xf2, 0xb8, 0x5c),
-            overlay: Color32::from_rgb(0x20, 0x25, 0x30),
+            overlay: Color32::from_rgba_unmultiplied(0x20, 0x25, 0x30, 246),
             shadow: Color32::from_black_alpha(150),
             tint: Color32::from_rgba_unmultiplied(0x1e, 0xd7, 0x60, 22),
-            glass: false,
-            glass_strength: 1.0,
+            glass: true,
+            glass_strength: strength,
         }
     }
 

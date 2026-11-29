@@ -128,6 +128,7 @@ pub enum Page {
     /// Spotify's radio seeded by a song, playlist, album, or artist, by the
     /// seed's URI.
     Radio(String),
+    ListeningStats,
     Queue,
     Settings,
 }
@@ -151,6 +152,7 @@ impl Page {
             Page::UserProfile(id) => format!("user-profile:{id}"),
             Page::Show(id) => format!("show:{id}"),
             Page::Radio(seed) => format!("radio:{seed}"),
+            Page::ListeningStats => "listening-stats".into(),
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
         }
@@ -168,6 +170,7 @@ impl Page {
             "artists" => Page::Artists,
             "podcasts" => Page::Podcasts,
             "episodes" => Page::Episodes,
+            "listening-stats" => Page::ListeningStats,
             "queue" => Page::Queue,
             "settings" => Page::Settings,
             other => {
@@ -675,19 +678,27 @@ pub enum TopPeriod {
     MediumTerm,
     LongTerm,
     LastWeek,
+    Today,
+    Yesterday,
 }
 
 impl TopPeriod {
-    pub const ALL: [TopPeriod; 4] = [
+    pub const ALL: [TopPeriod; 6] = [
+        Self::Today,
+        Self::Yesterday,
         Self::LastWeek,
         Self::ShortTerm,
         Self::MediumTerm,
         Self::LongTerm,
     ];
 
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Today | Self::Yesterday | Self::LastWeek)
+    }
+
     pub fn as_spotify(self) -> &'static str {
         match self {
-            Self::LastWeek | Self::ShortTerm => "short_term",
+            Self::Today | Self::Yesterday | Self::LastWeek | Self::ShortTerm => "short_term",
             Self::MediumTerm => "medium_term",
             Self::LongTerm => "long_term",
         }
@@ -699,6 +710,8 @@ impl TopPeriod {
             Self::MediumTerm => 1,
             Self::LongTerm => 2,
             Self::LastWeek => 3,
+            Self::Today => 4,
+            Self::Yesterday => 5,
         }
     }
 
@@ -707,6 +720,8 @@ impl TopPeriod {
             1 => Self::MediumTerm,
             2 => Self::LongTerm,
             3 => Self::LastWeek,
+            4 => Self::Today,
+            5 => Self::Yesterday,
             _ => Self::ShortTerm,
         }
     }
@@ -714,7 +729,9 @@ impl TopPeriod {
     pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         use crate::i18n::gettext;
         match self {
-            Self::LastWeek => gettext(locale, "Last 7 days"),
+            Self::Today => gettext(locale, "Today"),
+            Self::Yesterday => gettext(locale, "Yesterday"),
+            Self::LastWeek => gettext(locale, "This week"),
             Self::ShortTerm => gettext(locale, "Last 4 weeks"),
             Self::MediumTerm => gettext(locale, "Last 6 months"),
             Self::LongTerm => gettext(locale, "Past year"),
@@ -724,9 +741,12 @@ impl TopPeriod {
     pub fn subtitle(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
         use crate::i18n::gettext;
         match self {
-            Self::LastWeek => {
-                gettext(locale, "Calculated from your listening over the last 7 days.")
-            }
+            Self::Today => gettext(locale, "Calculated from your listening today."),
+            Self::Yesterday => gettext(locale, "Calculated from your listening yesterday."),
+            Self::LastWeek => gettext(
+                locale,
+                "Calculated from your listening this week (Monday to Sunday).",
+            ),
             Self::ShortTerm => gettext(
                 locale,
                 "Calculated from your listening over approximately the last 4 weeks.",
@@ -755,17 +775,17 @@ pub struct HomeData {
     /// The 20-track preview shown on Home for the active period.
     pub top_tracks: Loadable<Vec<Track>>,
     /// Cached 20-track previews for each period.
-    pub top_tracks_by_period: [Loadable<Vec<Track>>; 4],
+    pub top_tracks_by_period: [Loadable<Vec<Track>>; 6],
     /// Generations for each period's Home top tracks requests.
-    pub top_tracks_generations: [u64; 4],
+    pub top_tracks_generations: [u64; 6],
     /// The separately loaded, complete ranking shown by the Top Songs page for the active period.
     pub top_songs: Loadable<Vec<Track>>,
     /// Cached complete rankings for each period.
-    pub top_songs_by_period: [Loadable<Vec<Track>>; 4],
+    pub top_songs_by_period: [Loadable<Vec<Track>>; 6],
     pub top_songs_loading: bool,
     pub top_songs_complete: bool,
-    pub top_songs_by_period_loading: [bool; 4],
-    pub top_songs_by_period_complete: [bool; 4],
+    pub top_songs_by_period_loading: [bool; 6],
+    pub top_songs_by_period_complete: [bool; 6],
     pub recommendations: Loadable<Vec<Track>>,
     pub made_for_you: Loadable<Vec<Playlist>>,
     /// Whether the displayed cards came from the personalized session route.
@@ -794,7 +814,7 @@ pub struct HomeData {
     pub podcasts_generation: u64,
     pub generation: u64,
     pub top_songs_generation: u64,
-    pub top_songs_generations: [u64; 4],
+    pub top_songs_generations: [u64; 6],
     pub requested: bool,
     pub loaded_at: Option<Instant>,
     /// Answers the current refresh still waits for.
@@ -1504,6 +1524,7 @@ pub enum Action {
     SetHomeFilter(HomeFilter),
     SetHomeBentoWidget(crate::settings::BentoWidgetMode),
     SetHomePulseRange(crate::settings::PulseRange),
+    ToggleHomePulseDay,
     SetHomeLayoutLocked(bool),
     ReorderHomeShelf {
         id: crate::settings::HomeShelfId,
@@ -1516,6 +1537,8 @@ pub enum Action {
         seed: String,
         start_uri: Option<String>,
     },
+    SetStatsPeriod(crate::history::StatsPeriod),
+    SetGlassStrength(u8),
     SetPlayerBarStyle(crate::settings::PlayerBarStyle),
     SetTintIntensity(crate::settings::TintIntensity),
     ToggleQueuePanel,
