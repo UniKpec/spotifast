@@ -179,7 +179,10 @@ pub fn format_relative_date(locale: Locale, iso: &str, now: jiff::Timestamp) -> 
 
 /// Tears the id out of `spotify:track:abc` and friends.
 pub fn uri_id(uri: &str) -> Option<&str> {
-    uri.rsplit(':').next().filter(|id| !id.is_empty())
+    uri.rsplit(':')
+        .next()
+        .map(|id| &id[..id.find(['?', '#']).unwrap_or(id.len())])
+        .filter(|id| !id.is_empty())
 }
 
 pub fn uri_kind(uri: &str) -> Option<&str> {
@@ -655,6 +658,10 @@ mod tests {
     #[test]
     fn uris() {
         assert_eq!(uri_id("spotify:track:abc"), Some("abc"));
+        assert_eq!(
+            uri_id("spotify:playlist:0QpRgPTMywBgzIGYqq187z?sessionId=1795478400001&mode=enhanced"),
+            Some("0QpRgPTMywBgzIGYqq187z")
+        );
         assert_eq!(uri_kind("spotify:playlist:x"), Some("playlist"));
         assert_eq!(
             open_spotify_url("spotify:album:z").as_deref(),

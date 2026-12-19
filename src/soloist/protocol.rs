@@ -233,9 +233,59 @@ impl Client {
                     result,
                 })
             }
-            // Adding remains on the existing serialized queue writer, so an
-            // album and a single addition cannot overtake one another.
-            _ => None,
+        // Adding remains on the existing serialized queue writer, so an
+        // album and a single addition cannot overtake one another.
+        _ => None,
+        }
+    }
+
+    /// Spotify's cloud playback cache can keep reporting our own Soloist as
+    /// playing for several seconds after an output-switch restart, while the
+    /// fresh local child is still paused/inactive. Replace that stale cloud
+    /// snapshot with the local child's real state so restoration never skips
+    /// seeking and resuming.
+    pub async fn reconcile_inactive_playback(&self, state: &mut Option<PlaybackState>) {
+        let (port, device, active) = {
+            let endpoint = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+            match (endpoint.port, endpoint.device.clone(), endpoint.active) {
+                (Some(port), Some(device), active) => (port, device, active),
+                _ => return,
+            }
+        };
+        if active {
+            return;
+        }
+        let own_cloud = state.as_ref().is_some_and(|cloud| {
+            cloud.device.as_ref().and_then(|d| d.id.as_deref()) == device.id.as_deref()
+        });
+        if !own_cloud {
+            return;
+        }
+        match self
+            .rpc(port, json!({"command":"get_state"}), Some("playback_state"))
+            .await
+        {
+            Ok(local) => {
+                let local_active = local["is_active"] == true;
+                self.active(local_active);
+                let delay_ms = self.audio_delay_ms.load(Ordering::Relaxed);
+                if let Ok(parsed) = playback(&local, device, delay_ms) {
+                    *state = Some(parsed);
+                } else if let Some(cloud) = state.as_mut() {
+                    cloud.is_playing = false;
+                    if let Some(d) = cloud.device.as_mut() {
+                        d.is_active = false;
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some(cloud) = state.as_mut() {
+                    cloud.is_playing = false;
+                    if let Some(d) = cloud.device.as_mut() {
+                        d.is_active = false;
+                    }
+                }
+            }
         }
     }
     async fn rpc(&self, port: u16, body: Value, response_type: Option<&str>) -> Result<Value> {
@@ -1180,5 +1230,85 @@ mod tests {
             };
             assert!(client.dispatch(&offset_req).await.is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn inactive_soloist_replaces_stale_cloud_playing_state_with_local_truth() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let msg = socket.next().await.unwrap().unwrap();
+            let cmd: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(cmd["command"], "get_state");
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "playback_state",
+                        "is_active": false,
+                        "status": "paused",
+                        "volume": 70,
+                        "item": {
+                            "uri": "spotify:track:kept",
+                            "entity_type": "track",
+                            "decorations": {
+                                "identity": { "name": "Kept" },
+                                "playback": { "duration_ms": 200_000 }
+                            }
+                        },
+                        "position": { "position_ms": 1_843, "timestamp_ms": 0, "speed": 0.0 }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        });
+
+        let client = Client::default();
+        client.listening(Some(port));
+        let own = Device {
+            id: Some("soloist".into()),
+            name: "Soloist".into(),
+            is_active: true,
+            ..Default::default()
+        };
+        client.bind(Some(own.clone()));
+
+        // Stale cloud Web API snapshot from before the restart claims playing at 48.4s.
+        let mut state = Some(PlaybackState {
+            device: Some(own),
+            is_playing: true,
+            progress_ms: Some(48_403),
+            ..Default::default()
+        });
+        client.reconcile_inactive_playback(&mut state).await;
+        server.await.unwrap();
+
+        let reconciled = state.expect("local state preserved");
+        assert!(!reconciled.is_playing);
+        assert!(!reconciled.device.as_ref().unwrap().is_active);
+        assert_eq!(reconciled.progress_ms, Some(1_843));
+        assert_eq!(
+            reconciled.item.as_ref().map(|item| item.uri()),
+            Some("spotify:track:kept")
+        );
+
+        // Another device's cloud state is left untouched without hitting Soloist.
+        let mut other = Some(PlaybackState {
+            device: Some(Device {
+                id: Some("phone".into()),
+                name: "Phone".into(),
+                is_active: true,
+                ..Default::default()
+            }),
+            is_playing: true,
+            progress_ms: Some(12_000),
+            ..Default::default()
+        });
+        client.reconcile_inactive_playback(&mut other).await;
+        assert!(other.as_ref().unwrap().is_playing);
+        assert_eq!(other.as_ref().unwrap().progress_ms, Some(12_000));
     }
 }

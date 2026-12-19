@@ -22,6 +22,12 @@ const KINDS: [&str; 7] = [
 /// `spotify:user:NAME:playlist:ID`, while the app's models hold the plain
 /// `spotify:playlist:ID`; strict comparisons need the one shape.
 pub fn canonical_context_uri(uri: &str) -> String {
+    let uri = uri.trim();
+    let uri = if uri.starts_with("spotify:local:") || uri.starts_with("spotify:search:") {
+        uri
+    } else {
+        &uri[..uri.find(['?', '#']).unwrap_or(uri.len())]
+    };
     if let Some(rest) = uri.strip_prefix("spotify:user:") {
         // The collection context reports the account id raw, while the app compares
         // it against the encoded URI it plays. Return the encoded form so both match.
@@ -83,6 +89,7 @@ pub fn parse(text: &str) -> Option<String> {
         }
         segments
     } else if let Some(rest) = text.strip_prefix("spotify:") {
+        let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
         rest.split(':').filter(|part| !part.is_empty()).collect()
     } else {
         let rest = text
@@ -221,6 +228,28 @@ mod tests {
         assert_eq!(
             canonical_context_uri("spotify:user:carmine:playlist:37i9dQZF1DXcBWIGoYBM5M"),
             "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"
+        );
+        // Enhanced-session query suffixes are stripped so saved URIs stay valid
+        assert_eq!(
+            canonical_context_uri(
+                "spotify:playlist:0QpRgPTMywBgzIGYqq187z?sessionId=1795478400001&mode=enhanced"
+            ),
+            "spotify:playlist:0QpRgPTMywBgzIGYqq187z"
+        );
+        assert_eq!(
+            canonical_context_uri(
+                "spotify:user:carmine:playlist:37i9dQZF1DXcBWIGoYBM5M?si=abc#frag"
+            ),
+            "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"
+        );
+        assert_eq!(
+            canonical_context_uri("spotify:user:zoé:collection?mode=enhanced"),
+            "spotify:user:zo%C3%A9:collection"
+        );
+        assert_eq!(
+            parse("spotify:playlist:0QpRgPTMywBgzIGYqq187z?sessionId=1795478400001&mode=enhanced")
+                .as_deref(),
+            Some("spotify:playlist:0QpRgPTMywBgzIGYqq187z")
         );
     }
 

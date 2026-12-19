@@ -112,6 +112,10 @@ pub fn install_kept(automatic: bool, newest_run: Option<&str>, arguments: Vec<St
     let prepared = match updater.kept() {
         Ok(Some(prepared)) => prepared,
         Ok(None) => return false,
+        Err(error) if error.downcast_ref::<Unsupported>().is_some() => {
+            log::debug!("skipping kept update check on this installation: {error:#}");
+            return false;
+        }
         Err(error) => {
             log::warn!("the update downloaded earlier failed its checks: {error:#}");
             return false;

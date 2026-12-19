@@ -837,7 +837,6 @@ pub struct App {
     crossfade_fade_in: bool,
     crossfade_last_sent: Option<Instant>,
     crossfade_last_percent: Option<u8>,
-    crossfade_in_flight: Option<(u64, Instant)>,
     pub stats_period: crate::history::StatsPeriod,
     pub pulse_yesterday: bool,
     /// Context and track URIs whose pending play buttons show a spinner.
@@ -1041,7 +1040,7 @@ pub struct App {
     pub resume_position_ms: u32,
     /// The song and position a resume asked its context to start at, until
     /// the player reports what it started.
-    resume_load: Option<(String, u32)>,
+    resume_load: Option<ResumeLoad>,
     /// Manually queued songs restored with the remembered track.
     pub resume_queue: Vec<String>,
     /// Manually queued songs from this session, oldest first.
@@ -1253,9 +1252,47 @@ const LYRICS_RETRIES: [Duration; 4] = [
 const SOLOIST_VOLUME_PACE: Duration = Duration::from_millis(100);
 /// Minimum interval between automatic crossfade volume updates.
 const CROSSFADE_STEP_PACE: Duration = Duration::from_millis(80);
-/// Coarser pacing when crossfade talks over Soloist's local WebSocket RPC.
-const SOLOIST_CROSSFADE_STEP_PACE: Duration = Duration::from_millis(250);
-const SOLOIST_CROSSFADE_MIN_DELTA: u8 = 3;
+/// How long to wait after a remote resume returns OK before falling back to
+/// the saved track alone when playback stays stopped (e.g. Soloist
+/// `AdvanceStuck / unplayable` on a rotated playlist such as Daylist).
+const RESUME_REMOTE_STALL_GRACE: Duration = Duration::from_millis(1_500);
+
+#[derive(Clone, Debug)]
+enum ResumeLoadKind {
+    /// Resuming a track inside a context; falls back to the track alone.
+    Context,
+    /// Output-switch `seek + play` on a retained track; falls back to `resume_last`
+    /// with the snapshot's position and context intact.
+    OutputRestore { context_uri: Option<String> },
+}
+
+#[derive(Clone, Debug)]
+struct ResumeLoad {
+    uri: String,
+    position_ms: u32,
+    remote_ok_at: Option<Instant>,
+    kind: ResumeLoadKind,
+}
+
+impl ResumeLoad {
+    fn context(uri: String, position_ms: u32) -> Self {
+        Self {
+            uri,
+            position_ms,
+            remote_ok_at: None,
+            kind: ResumeLoadKind::Context,
+        }
+    }
+
+    fn restore(uri: String, position_ms: u32, context_uri: Option<String>) -> Self {
+        Self {
+            uri,
+            position_ms,
+            remote_ok_at: None,
+            kind: ResumeLoadKind::OutputRestore { context_uri },
+        }
+    }
+}
 
 /// The tray menu's Play or Pause entry, for what is playing.
 fn play_pause_label(playing: bool) -> &'static str {
@@ -1663,7 +1700,6 @@ impl App {
             crossfade_fade_in: false,
             crossfade_last_sent: None,
             crossfade_last_percent: None,
-            crossfade_in_flight: None,
             stats_period: crate::history::StatsPeriod::default(),
             pulse_yesterday: false,
             pending_play_keys: Vec::new(),
@@ -1760,9 +1796,17 @@ impl App {
             user_names_revision: 0,
             user_name_failures: HashMap::new(),
             user_images: HashMap::new(),
-            recent_contexts: session.recent_contexts.clone(),
-            resume_context: session.last_context.clone(),
-            resume_track: session.last_track.clone(),
+            recent_contexts: sanitize_recent_contexts(&session.recent_contexts),
+            resume_context: session
+                .last_context
+                .as_deref()
+                .map(crate::link::canonical_context_uri)
+                .filter(|uri| !uri.is_empty() && uri != "spotify:webapi"),
+            resume_track: session
+                .last_track
+                .as_deref()
+                .map(crate::link::canonical_context_uri)
+                .filter(|uri| !uri.is_empty()),
             resume_position_ms: session.last_position_ms,
             resume_load: None,
             resume_queue: session.last_added_queue.clone(),
@@ -2821,9 +2865,7 @@ impl App {
             });
         let own_soloist = self.soloist_device_id.is_some()
             && self.soloist_device_id.as_deref() == device.and_then(|d| d.id.as_deref());
-        let volume = if own_soloist && let Some(base) = self.crossfade_base_volume {
-            base
-        } else if self.has_soloist_output_volume() && own_soloist {
+        let volume = if self.has_soloist_output_volume() && own_soloist {
             self.backend.soloist_output_volume.percent()
         } else if let Some(percent) = self.soloist_route_volume().filter(|_| own_soloist) {
             percent
@@ -4053,8 +4095,9 @@ impl App {
         let Some(uri) = snapshot.uri else { return };
         let retained = own.filter(|s| s.item.as_ref().is_some_and(|item| item.uri() == uri));
         if let Some(state) = retained {
-            let seek =
-                snapshot.position_ms > 2_000 && state.progress_ms.unwrap_or_default() <= 2_000;
+            let progress = state.progress_ms.unwrap_or_default();
+            let seek = snapshot.position_ms > 2_000
+                && (progress <= 2_000 || snapshot.position_ms > progress.saturating_add(5_000));
             let playing_changed = snapshot.was_playing != state.is_playing;
             if seek {
                 self.last_manual_seek_at = Some(Instant::now());
@@ -4068,6 +4111,16 @@ impl App {
                 } else {
                     RemoteAction::Pause
                 };
+                if action == RemoteAction::Play {
+                    self.resume_track = Some(uri.clone());
+                    self.resume_context = snapshot.context_uri.clone();
+                    self.resume_position_ms = snapshot.position_ms;
+                    self.resume_load = Some(ResumeLoad::restore(
+                        uri,
+                        snapshot.position_ms,
+                        snapshot.context_uri,
+                    ));
+                }
                 self.backend.api(ApiRequest::Remote {
                     action,
                     device_id: Some(id),
@@ -4124,7 +4177,6 @@ impl App {
                 self.soloist_bind_retry_at = None;
                 self.soloist_bind_retries = 0;
                 self.devices_refresh_background = false;
-                self.crossfade_in_flight = None;
                 self.soloist_resume = None;
                 self.soloist_output_switch_at = None;
                 self.soloist_give_up();
@@ -5060,14 +5112,25 @@ impl App {
         // not hold the recommendation that followed it, starts at its first
         // song instead. Replace that with the song itself, before the saved
         // queue or the saved song learn of the detour (#856).
-        if now.local
-            && let Some((uri, position_ms)) = self.resume_load.take()
-            && now.uri != uri
-        {
-            let mut request = PlayRequest::tracks(vec![uri]);
-            request.position_ms = position_ms;
-            self.play_request(request, false);
-            return;
+        if let Some(resume) = &self.resume_load {
+            let remote_confirmed_playing = !now.local
+                && resume.remote_ok_at.is_some()
+                && self
+                    .remote_fresh()
+                    .is_some_and(|remote| remote.state.is_playing);
+            if matches!(resume.kind, ResumeLoadKind::Context)
+                && now.uri != resume.uri
+                && (now.local || remote_confirmed_playing)
+            {
+                let resume = self.resume_load.take().expect("checked above");
+                let mut request = PlayRequest::tracks(vec![resume.uri]);
+                request.position_ms = resume.position_ms;
+                self.play_request(request, false);
+                return;
+            }
+            if now.uri == resume.uri && (now.local || remote_confirmed_playing) {
+                self.resume_load = None;
+            }
         }
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
         let new_occurrence =
@@ -5130,9 +5193,22 @@ impl App {
         if now.local {
             self.last_now_playing_sequence = self.local.track_sequence;
         }
-        self.resume_context = self.playing_context_uri();
         self.resume_track = Some(now.uri.clone());
-        self.resume_position_ms = 0;
+        if let Some(resume) = self
+            .resume_load
+            .as_ref()
+            .filter(|resume| resume.uri == now.uri)
+        {
+            if let ResumeLoadKind::OutputRestore { context_uri } = &resume.kind {
+                self.resume_context = context_uri.clone().or_else(|| self.playing_context_uri());
+            } else {
+                self.resume_context = self.playing_context_uri();
+            }
+            self.resume_position_ms = resume.position_ms;
+        } else {
+            self.resume_context = self.playing_context_uri();
+            self.resume_position_ms = 0;
+        }
         if now.local
             && !now.is_episode
             && let Some(id) = &now.id
@@ -5280,6 +5356,20 @@ impl App {
         self.retry_soloist_bind_when_due(ctx);
         self.apply_soloist_prefs_when_due(ctx);
         self.tick_crossfade(ctx);
+        if let Some(ok_at) = self
+            .resume_load
+            .as_ref()
+            .and_then(|load| load.remote_ok_at)
+        {
+            let elapsed = ok_at.elapsed();
+            if elapsed >= RESUME_REMOTE_STALL_GRACE {
+                if !self.remote_poll_pending {
+                    self.poll_remote(false);
+                }
+            } else {
+                ctx.request_repaint_after(RESUME_REMOTE_STALL_GRACE - elapsed);
+            }
+        }
         if self.queued_play.is_some() && self.soloist_waiting() && !self.soloist_recovering() {
             self.soloist_give_up();
         }
@@ -9873,6 +9963,7 @@ impl App {
                         if uri != previous_uri {
                             self.on_now_playing_changed();
                         }
+                        self.check_stalled_remote_resume();
                     }
                     Err(error) => log::debug!("playback state unavailable: {error}"),
                 }
@@ -11349,12 +11440,6 @@ impl App {
             },
             ApiResponse::Remote { action, result } => {
                 if let RemoteAction::Volume { request } = action {
-                    if self
-                        .crossfade_in_flight
-                        .is_some_and(|(in_flight, _)| in_flight == request)
-                    {
-                        self.crossfade_in_flight = None;
-                    }
                     let Some(pending) = &mut self.pending_remote_volume else {
                         return;
                     };
@@ -11374,6 +11459,11 @@ impl App {
                     Ok(()) => {
                         self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
                         self.remote_command_at = Some(Instant::now());
+                        if action == RemoteAction::Play
+                            && let Some(resume) = &mut self.resume_load
+                        {
+                            resume.remote_ok_at = Some(Instant::now());
+                        }
                         if action == RemoteAction::Shuffle {
                             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                             if let Some(pending) = &mut self.queue_shuffle_pending {
@@ -11386,6 +11476,23 @@ impl App {
                     Err(error) => {
                         self.optimistic_playing = None;
                         self.pending_remote_position = None;
+                        if action == RemoteAction::Play
+                            && let Some(resume) = self.resume_load.take()
+                        {
+                            match resume.kind {
+                                ResumeLoadKind::OutputRestore { .. } => {
+                                    self.fallback_resume_load(resume);
+                                    self.poll_remote_soon();
+                                    return;
+                                }
+                                ResumeLoadKind::Context if is_resume_context_error(&error) => {
+                                    self.fallback_resume_load(resume);
+                                    self.poll_remote_soon();
+                                    return;
+                                }
+                                ResumeLoadKind::Context => {}
+                            }
+                        }
                         if matches!(action, RemoteAction::Volume { .. }) {
                             self.pending_remote_volume = None;
                             self.settled_remote_volume = None;
@@ -11404,8 +11511,11 @@ impl App {
                             self.devices_failed_at,
                             self.locale,
                         );
+                        let raw_error = error.to_string();
+                        let detail =
+                            crate::ui::widgets::sanitize_error_message(&raw_error, self.locale);
                         self.toast_error(format!(
-                            "{}: {error}.{hint}",
+                            "{}: {detail}.{hint}",
                             remote_action_label(self.locale, action)
                         ));
                     }
@@ -11926,11 +12036,12 @@ impl App {
     /// sidebar's order.
     fn note_recent_context(&mut self, uri: &str) {
         self.session_dirty = true;
-        if !Self::is_sidebar_context(uri) {
+        let uri = crate::link::canonical_context_uri(uri);
+        if !Self::is_sidebar_context(&uri) {
             return;
         }
-        self.recent_contexts.retain(|held| held != uri);
-        self.recent_contexts.insert(0, uri.to_string());
+        self.recent_contexts.retain(|held| held != &uri);
+        self.recent_contexts.insert(0, uri);
         self.recent_contexts.truncate(RECENT_CONTEXTS_KEPT);
     }
 
@@ -11944,15 +12055,19 @@ impl App {
     /// already in the order keeps the place a newer play gave it.
     fn note_older_contexts(&mut self, history: &[crate::api::models::PlayHistory]) {
         for play in history {
-            let Some(uri) = play.context.as_ref().map(|context| context.uri.as_str()) else {
+            let Some(uri) = play
+                .context
+                .as_ref()
+                .map(|context| crate::link::canonical_context_uri(&context.uri))
+            else {
                 continue;
             };
             if self.recent_contexts.len() >= RECENT_CONTEXTS_KEPT {
                 break;
             }
-            if Self::is_sidebar_context(uri) && !self.recent_contexts.iter().any(|held| held == uri)
+            if Self::is_sidebar_context(&uri) && !self.recent_contexts.iter().any(|held| held == &uri)
             {
-                self.recent_contexts.push(uri.to_string());
+                self.recent_contexts.push(uri);
                 self.session_dirty = true;
             }
         }
@@ -12168,11 +12283,18 @@ impl App {
         }
     }
 
+    fn can_rebind_soloist(&self) -> bool {
+        self.settings.soloist_enabled
+            && matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
+            && self.soloist_device_id.is_none()
+            && self.remote_elsewhere().is_none()
+    }
+
     /// With `shuffle_first`, shuffle is turned on before playback starts,
     /// in one ordered exchange: two independent requests race, and shuffle
     /// sometimes lost.
     fn play_request(&mut self, request: PlayRequest, shuffle_first: bool) {
-        if self.soloist_waiting() && !self.soloist_recovering() {
+        if self.soloist_waiting() && !self.soloist_recovering() && !self.can_rebind_soloist() {
             return;
         }
         self.active_home_radio_seed = None;
@@ -12604,11 +12726,7 @@ impl App {
         // Whatever starts now replaces a play still waiting for Liked Songs.
         self.liked_play_wait = None;
         if self.soloist_waiting() && !self.soloist_recovering() {
-            if self.settings.soloist_enabled
-                && matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
-                && self.soloist_device_id.is_none()
-                && self.remote_elsewhere().is_none()
-            {
+            if self.can_rebind_soloist() {
                 self.soloist_bind_retries = 0;
                 self.soloist_bind_retry_at = None;
                 self.devices_refresh_background = !self.show_devices;
@@ -13240,12 +13358,30 @@ impl App {
     /// Play what was playing when the app last closed. `false` when
     /// nothing is known to resume.
     fn resume_last(&mut self) -> bool {
-        let Some(track) = self.resume_track.clone() else {
+        let Some(track) = self
+            .resume_track
+            .as_deref()
+            .map(crate::link::canonical_context_uri)
+            .filter(|uri| !uri.is_empty())
+        else {
             return false;
         };
-        let mut request = match self.resume_context.clone() {
-            Some(context) => PlayRequest::context(context).starting_at_uri(track),
-            None => PlayRequest::tracks(vec![track]),
+        let remote = !matches!(self.target(), Target::Local);
+        let context = self
+            .resume_context
+            .as_deref()
+            .map(crate::link::canonical_context_uri)
+            .filter(|uri| is_resumable_context_uri(uri));
+        let mut request = if remote && track.starts_with(LOCAL_URI_PREFIX) {
+            let Some(context) = context else {
+                return false;
+            };
+            PlayRequest::context(context)
+        } else {
+            match context {
+                Some(context) => PlayRequest::context(context).starting_at_uri(track),
+                None => PlayRequest::tracks(vec![track]),
+            }
         };
         request.position_ms = self.resume_position_ms;
         self.play_resumed(request);
@@ -13258,9 +13394,59 @@ impl App {
             .context_uri
             .as_ref()
             .and(request.offset_uri.clone())
-            .map(|uri| (uri, request.position_ms));
+            .map(|uri| ResumeLoad::context(uri, request.position_ms));
         self.play_request(request, false);
         self.resume_load = expected;
+    }
+
+    /// Recovers once when a remote/Soloist resume or output-switch restore got
+    /// an OK answer from Spotify/Soloist but playback still never started
+    /// (for example Soloist `AdvanceStuck / unplayable` on a rotated Daylist,
+    /// or `seek + play` ignored by an inactive Soloist).
+    fn check_stalled_remote_resume(&mut self) {
+        let Some(resume) = &self.resume_load else {
+            return;
+        };
+        let Some(ok_at) = resume.remote_ok_at else {
+            return;
+        };
+        if self.remote_fresh().is_some_and(|remote| {
+            remote.state.is_playing
+                && remote
+                    .state
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| item.uri() == resume.uri)
+        }) {
+            self.resume_load = None;
+            return;
+        }
+        if ok_at.elapsed() < RESUME_REMOTE_STALL_GRACE {
+            return;
+        }
+        let Some(resume) = self.resume_load.take() else {
+            return;
+        };
+        self.fallback_resume_load(resume);
+    }
+
+    fn fallback_resume_load(&mut self, resume: ResumeLoad) {
+        match resume.kind {
+            ResumeLoadKind::OutputRestore { context_uri } => {
+                self.resume_track = Some(resume.uri);
+                self.resume_context = context_uri;
+                self.resume_position_ms = resume.position_ms;
+                self.last_manual_seek_at = Some(Instant::now());
+                self.resume_last();
+            }
+            ResumeLoadKind::Context => {
+                self.resume_context = None;
+                self.session_dirty = true;
+                let mut request = PlayRequest::tracks(vec![resume.uri]);
+                request.position_ms = resume.position_ms;
+                self.play_request(request, false);
+            }
+        }
     }
 
     fn toggle_play(&mut self) {
@@ -13348,6 +13534,7 @@ impl App {
                 }
                 self.set_play_pending(vec!["::toggle".into()]);
                 if playing == Some(true) {
+                    self.resume_load = None;
                     self.remote(RemoteAction::Pause, device_id);
                 } else {
                     self.remote(RemoteAction::Play, device_id);
@@ -13507,75 +13694,35 @@ impl App {
     }
 
     fn apply_crossfade_volume(&mut self, percent: u8, settle: bool) {
-        let percent = percent.min(100);
-        if self.has_soloist_output_volume() && self.targets_own_soloist() {
-            self.backend.soloist_output_volume.set(percent);
-            self.pending_remote_volume = None;
+        if !matches!(self.target(), Target::Local) {
             return;
         }
-        if self.soloist_route_volume().is_some()
-            && self.targets_own_soloist()
-            && self.can_set_volume()
-        {
-            self.backend.soloist_output_volume.lead(percent);
-        }
-        match self.target() {
-            Target::Local => {
-                let volume = percent_to_volume(percent);
-                self.local.volume = volume;
-                self.pending_local_volume = Some((volume, Instant::now()));
-                self.backend.player(if settle {
-                    PlayerCommand::Volume(volume)
-                } else {
-                    PlayerCommand::VolumePreview(volume)
-                });
-            }
-            Target::Remote(device_id) if self.targets_own_soloist() && self.can_set_volume() => {
-                self.soloist_volume_preview = Some(Instant::now());
-                self.remote_volume_request += 1;
-                if settle {
-                    self.pending_remote_volume = Some(PendingRemoteVolume {
-                        percent,
-                        device_id: device_id.clone(),
-                        request: self.remote_volume_request,
-                        after_poll: None,
-                        written_at: None,
-                        mismatches: 0,
-                    });
-                } else {
-                    self.crossfade_in_flight = Some((self.remote_volume_request, Instant::now()));
-                }
-                self.backend.api(ApiRequest::Remote {
-                    action: RemoteAction::Volume {
-                        request: self.remote_volume_request,
-                    },
-                    device_id,
-                    play: None,
-                    position_ms: 0,
-                    percent,
-                    flag: false,
-                    repeat: String::new(),
-                });
-            }
-            Target::Remote(_) => {}
-        }
+        let volume = percent_to_volume(percent.min(100));
+        self.local.volume = volume;
+        self.pending_local_volume = Some((volume, Instant::now()));
+        self.backend.player(if settle {
+            PlayerCommand::Volume(volume)
+        } else {
+            PlayerCommand::VolumePreview(volume)
+        });
     }
 
     fn restore_crossfade_volume(&mut self) {
         self.crossfade_fade_in = false;
         self.crossfade_last_percent = None;
         self.crossfade_last_sent = None;
-        self.crossfade_in_flight = None;
         if let Some(base) = self.crossfade_base_volume.take() {
             self.apply_crossfade_volume(base, true);
         }
     }
 
     /// Smoothly ramps volume down near track end and back up on the next track
-    /// while playing through the built-in player or own Soloist.
+    /// while playing through the built-in player. Soloist manages its own
+    /// native dual-stream crossfade and listening volume, so master-volume
+    /// crossfading must never run on top of it.
     fn tick_crossfade(&mut self, ctx: &egui::Context) {
         let crossfade_secs = self.settings.crossfade_secs.min(12);
-        let eligible = matches!(self.target(), Target::Local) || self.targets_own_soloist();
+        let eligible = matches!(self.target(), Target::Local);
         if crossfade_secs == 0 || !eligible || self.volume_is_muted() {
             self.restore_crossfade_volume();
             self.crossfade_track_uri = None;
@@ -13592,13 +13739,7 @@ impl App {
         let duration_ms = now.duration_ms;
         let position_ms = now.position_ms;
         let now_volume = now.volume_percent;
-
-        let uses_soloist_rpc = self.targets_own_soloist() && !self.has_soloist_output_volume();
-        let step_pace = if uses_soloist_rpc {
-            SOLOIST_CROSSFADE_STEP_PACE
-        } else {
-            CROSSFADE_STEP_PACE
-        };
+        let step_pace = CROSSFADE_STEP_PACE;
 
         if loading {
             ctx.request_repaint_after(step_pace);
@@ -13660,17 +13801,7 @@ impl App {
         let due = self
             .crossfade_last_sent
             .is_none_or(|at| at.elapsed() >= step_pace);
-        let in_flight = uses_soloist_rpc
-            && self
-                .crossfade_in_flight
-                .is_some_and(|(_, sent)| sent.elapsed() < Duration::from_secs(1));
-        let delta_ok = !uses_soloist_rpc
-            || target_percent == 0
-            || target_percent == base
-            || self
-                .crossfade_last_percent
-                .is_none_or(|prev| prev.abs_diff(target_percent) >= SOLOIST_CROSSFADE_MIN_DELTA);
-        if due && !in_flight && delta_ok && self.crossfade_last_percent != Some(target_percent) {
+        if due && self.crossfade_last_percent != Some(target_percent) {
             self.crossfade_last_sent = Some(Instant::now());
             self.crossfade_last_percent = Some(target_percent);
             self.apply_crossfade_volume(target_percent, false);
@@ -18382,6 +18513,57 @@ fn friendly_api_error(locale: Locale, error: &crate::api::ApiError) -> String {
         gettext(locale, "Network connection error. Check your connection.").into_owned()
     } else {
         error.to_string()
+    }
+}
+
+/// Canonicalises and deduplicates sidebar context URIs loaded from `session.json`
+/// so legacy `?sessionId=...&mode=enhanced` suffixes never persist.
+fn sanitize_recent_contexts(contexts: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::with_capacity(contexts.len().min(RECENT_CONTEXTS_KEPT));
+    for raw in contexts {
+        let uri = crate::link::canonical_context_uri(raw);
+        if App::is_sidebar_context(&uri) && !cleaned.contains(&uri) {
+            cleaned.push(uri);
+            if cleaned.len() >= RECENT_CONTEXTS_KEPT {
+                break;
+            }
+        }
+    }
+    cleaned
+}
+
+/// Whether `uri` is a context Spotify's `PUT /me/player/play` accepts.
+/// Radio stations (`spotify:station:...`), `spotify:webapi`, and malformed URIs
+/// are rejected with 400 Invalid context URI and must fall back to the track.
+fn is_resumable_context_uri(uri: &str) -> bool {
+    if let Some(rest) = uri.strip_prefix("spotify:user:") {
+        return rest
+            .strip_suffix(":collection")
+            .is_some_and(|user| !user.is_empty() && !user.contains(':'));
+    }
+    let Some(rest) = uri.strip_prefix("spotify:") else {
+        return false;
+    };
+    let Some((kind, id)) = rest.split_once(':') else {
+        return false;
+    };
+    matches!(kind, "album" | "artist" | "playlist" | "show")
+        && !id.is_empty()
+        && !id.contains([':', '?', '#'])
+}
+
+/// Whether a failed remote `Play` error indicates a bad/stale context or offset
+/// rather than a missing playback device, so resuming the track alone can work.
+fn is_resume_context_error(error: &crate::api::ApiError) -> bool {
+    match error {
+        crate::api::ApiError::Status {
+            status: 400 | 403, ..
+        } => true,
+        crate::api::ApiError::Status {
+            status: 404,
+            message,
+        } => !message.to_ascii_lowercase().contains("device"),
+        _ => false,
     }
 }
 
@@ -42545,6 +42727,195 @@ mod tests {
         app.settings.crossfade_secs = 0;
         app.tick_crossfade(&ctx);
         assert_eq!(app.local.volume, base_volume);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn crossfade_never_adjusts_soloist_volume() {
+        let (ctx, mut app) = listening_on_soloist("soloist-no-master-crossfade");
+        app.settings.crossfade_secs = 7;
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("own".into()),
+                    name: "owned".into(),
+                    is_active: true,
+                    volume_percent: Some(70),
+                    ..Default::default()
+                }),
+                item: Some(queued_song("spotify:track:a")),
+                is_playing: true,
+                progress_ms: Some(197_000),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.tick_crossfade(&ctx);
+        assert!(app.crossfade_base_volume.is_none());
+        assert!(app.backend.take_remote_play_requests().is_empty());
+
+        // Transition to next track inside the 7s window: still never touches Soloist volume.
+        app.remote.as_mut().unwrap().state.item = Some(queued_song("spotify:track:b"));
+        app.remote.as_mut().unwrap().state.progress_ms = Some(400);
+        app.tick_crossfade(&ctx);
+        assert!(app.crossfade_base_volume.is_none());
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn resume_last_strips_enhanced_query_and_recovers_from_stale_soloist_context() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-resume-fallback");
+        app.resume_context = Some(
+            "spotify:playlist:0QpRgPTMywBgzIGYqq187z?sessionId=1795478400001&mode=enhanced".into(),
+        );
+        app.resume_track = Some("spotify:track:saved".into());
+        app.resume_position_ms = 24_000;
+
+        assert!(app.resume_last());
+        let sent = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            sent.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(req),
+                ..
+            }] if req.context_uri.as_deref() == Some("spotify:playlist:0QpRgPTMywBgzIGYqq187z")
+                && req.offset_uri.as_deref() == Some("spotify:track:saved")
+                && req.position_ms == 24_000
+        ));
+
+        // If Spotify rejects the context with 400 Invalid context URI, fall back once to the track alone without toasting.
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Err(crate::api::ApiError::Status {
+                status: 400,
+                message: "Invalid context uri".into(),
+            }),
+        });
+        assert!(app.toasts.is_empty());
+        assert!(app.resume_context.is_none());
+        let retry = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            retry.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(req),
+                ..
+            }] if req.context_uri.is_none()
+                && req.uris == ["spotify:track:saved"]
+                && req.position_ms == 24_000
+        ));
+
+        // If Soloist returns 204 OK on a rotated Daylist then stays stopped (AdvanceStuck), fall back after grace.
+        app.resume_context = Some("spotify:playlist:daylist".into());
+        app.resume_track = Some("spotify:track:rotated".into());
+        app.resume_position_ms = 10_000;
+        assert!(app.resume_last());
+        app.backend.take_remote_play_requests();
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Ok(()),
+        });
+        app.resume_load.as_mut().unwrap().remote_ok_at =
+            Some(Instant::now() - RESUME_REMOTE_STALL_GRACE - Duration::from_millis(50));
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(None),
+        });
+        let stall_retry = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            stall_retry.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(req),
+                ..
+            }] if req.context_uri.is_none()
+                && req.uris == ["spotify:track:rotated"]
+                && req.position_ms == 10_000
+        ));
+
+        // Unsupported station context skips context_uri immediately.
+        app.resume_context = Some("spotify:station:track:abc".into());
+        app.resume_track = Some("spotify:track:radio".into());
+        app.resume_position_ms = 5_000;
+        assert!(app.resume_last());
+        let station_play = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            station_play.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(req),
+                ..
+            }] if req.context_uri.is_none() && req.uris == ["spotify:track:radio"]
+        ));
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn play_request_queues_and_rebinds_when_soloist_is_ready_but_unbound() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-rebind-queue");
+        app.soloist_device_id = None;
+        app.selected_device = None;
+        app.soloist_status_at = Instant::now() - SOLOIST_PAIRING_GRACE - Duration::from_secs(1);
+        app.soloist_bind_retry_at = None;
+        app.devices_loading = false;
+        assert!(app.soloist_waiting());
+        assert!(!app.soloist_recovering());
+
+        app.play_request(PlayRequest::tracks(vec!["spotify:track:queued".into()]), false);
+        assert!(
+            app.queued_play
+                .as_ref()
+                .is_some_and(|req| req.uris == ["spotify:track:queued"]),
+            "play_request must reach start_play's rebind-and-queue branch"
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn output_switch_restore_falls_back_to_resume_last_if_inactive_soloist_refuses_seek_play() {
+        let (_ctx, mut app) = listening_on_soloist("soloist-restore-ws-refused");
+        switch_soloist_output(&mut app, true);
+        let reply = PlaybackState {
+            device: Some(app.devices[0].clone()),
+            item: Some(queued_song("spotify:track:kept")),
+            progress_ms: Some(1_843),
+            is_playing: false,
+            ..Default::default()
+        };
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: app.remote_poll_seq,
+            result: Ok(Some(reply)),
+        });
+        // First tries seek + play over Soloist WS.
+        let first = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            first.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: None,
+                position_ms: 42_000,
+                ..
+            }]
+        ));
+        // If inactive Soloist refuses the local WS command, falls back once to resume_last().
+        app.handle_api(ApiResponse::Remote {
+            action: RemoteAction::Play,
+            result: Err(crate::api::ApiError::Network(
+                "Soloist refused this command. Check its connection and try again.".into(),
+            )),
+        });
+        assert!(app.toasts.is_empty());
+        let fallback = app.backend.take_remote_play_requests();
+        assert!(matches!(
+            fallback.as_slice(),
+            [ApiRequest::Remote {
+                action: RemoteAction::Play,
+                play: Some(req),
+                ..
+            }] if req.uris == ["spotify:track:kept"] && req.position_ms == 42_000
+        ));
         app.backend.shutdown();
     }
 

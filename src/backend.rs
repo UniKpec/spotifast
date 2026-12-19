@@ -5384,7 +5384,9 @@ impl Worker {
             let (response, expired) = tokio::select! {
                 _ = session.changed() => return,
                 result = async {
-                    if let Some(soloist) = soloist && let Some(response) = soloist.dispatch(&request).await {
+                    if let Some(soloist) = soloist.as_ref()
+                        && let Some(response) = soloist.dispatch(&request).await
+                    {
                         // Soloist describes only the first songs of its
                         // queue; the session looks up the rest, if it is
                         // signed in to the same account.
@@ -5403,7 +5405,13 @@ impl Worker {
                         };
                         return (response, Vec::new());
                     }
-                    handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await
+                    let (mut response, expired) = handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await;
+                    if let Some(soloist) = soloist.as_ref()
+                        && let ApiResponse::PlaybackState { result: Ok(state), .. } = &mut response
+                    {
+                        soloist.reconcile_inactive_playback(state).await;
+                    }
+                    (response, expired)
                 } => result,
             };
             // Apply completion on the command loop. A late response cannot
@@ -5838,7 +5846,11 @@ where
             if let ApiError::SignInExpired { api_source } = &error {
                 expired.push(*api_source);
             }
-            log::warn!("Made for you session read failed; trying shared search fallback: {error}");
+            if error.status() == Some(503) {
+                log::debug!("Made for you session read unavailable at start; trying shared search fallback: {error}");
+            } else {
+                log::warn!("Made for you session read failed; trying shared search fallback: {error}");
+            }
             let result = fallback().await;
             if let Err(ApiError::SignInExpired { api_source }) = &result
                 && !expired.contains(api_source)
